@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NC LC Sync</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="app">
+      <h1>NC LC Sync</h1>
+      <p class="hint">Sync unique solved problems across LeetCode and NeetCode.</p>
+      <button id="syncBtn" type="button">Run Sync</button>
+      <p id="status" class="status">Idle</p>
+
+      <section id="totals" class="totals hidden">
+        <div><span>Unique</span><strong id="uniqueSolved">0</strong></div>
+        <div><span>LC</span><strong id="leetcodeSolved">0</strong></div>
+        <div><span>NC</span><strong id="neetcodeSolved">0</strong></div>
+        <div><span>Both</span><strong id="bothSolved">0</strong></div>
+      </section>
+
+      <details class="details">
+        <summary>Details</summary>
+        <pre id="detailsOutput"></pre>
+      </details>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

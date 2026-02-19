@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nclc-tracker"
+version = "0.1.0"
+description = "CLI tool to sync completed problems between LeetCode and NeetCode."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "playwright>=1.48.0",
+  "python-dotenv>=1.0.1",
+  "requests>=2.32.0",
+]
+
+[project.scripts]
+nclc-sync = "nclc_tracker.cli:main"
+
+[tool.setuptools]
+packages = ["nclc_tracker"]

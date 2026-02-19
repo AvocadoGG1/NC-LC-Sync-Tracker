@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "NC LC Sync Tracker",
+  "version": "0.1.0",
+  "description": "Sync solved problems between NeetCode and LeetCode with unique counting.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://leetcode.com/*",
+    "https://neetcode.io/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "NC LC Sync",
+    "default_popup": "popup.html"
+  }
+}
