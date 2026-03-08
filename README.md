@@ -1,88 +1,62 @@
-# NC/LC Tracking CLI
+# AutomateNCandLCTracking
 
-CLI tool to sync completed problems between `neetcode.io` and `leetcode.com`.
+Tools for syncing solved problems across LeetCode and NeetCode.
 
-## What It Does
+This repo currently contains two implementations:
 
-- Pulls solved LeetCode problems via LeetCode GraphQL API (`status: AC`).
-- Scrapes completed NeetCode problems in a real browser session (Playwright).
-- Matches by normalized LeetCode problem title.
-- Counts duplicate completion across both sites as a single unique problem.
-- Prints breakdowns:
-  - total unique solved
-  - by source (`leetcode_only`, `neetcode_only`, `both`)
-  - by difficulty
-  - by topic
-- Saves a JSON report to disk.
+- a Chrome extension in `chrome_extension/`
+- an older Python CLI in `nclc_tracker/`
 
-## Setup
+The Chrome extension is the primary packaged product in this repo today.
 
-1. Install the package:
+## Chrome Extension
 
-```bash
-pip install -e .
-```
+The extension syncs your solved problems across LeetCode and NeetCode, dedupes by normalized title, and shows a combined unique solved total.
 
-2. Copy `.env.example` to `.env` and set LeetCode credentials:
+Current extension features:
 
-```bash
-cp .env.example .env
-```
+- one-click sync from the popup
+- LeetCode solved data via GraphQL
+- NeetCode completed data via authenticated callable API access from the signed-in browser session
+- unique solved counting across both sources
+- manual mapping UI for unresolved NeetCode refs
+- diagnostics for last sync health and NeetCode raw/matched/unresolved refs
+- local storage of the latest sync result and manual mappings
 
-Required:
-- `LEETCODE_SESSION`
+Extension docs live in `chrome_extension/README.md`.
 
-Optional:
-- `LEETCODE_CSRFTOKEN`
-- `LEETCODE_COOKIE` (full cookie string; overrides the two vars above)
+Useful extension files:
 
-3. Save NeetCode auth (persistent automation browser profile + storage snapshot):
+- `chrome_extension/background.js`
+- `chrome_extension/popup.html`
+- `chrome_extension/popup.css`
+- `chrome_extension/popup.js`
+- `chrome_extension/manifest.json`
 
-```bash
-nclc-sync auth-neetcode --browser-channel msedge
-```
+## Python CLI
 
-This opens a Playwright-managed Edge profile stored at `.auth/neetcode_profile`.
-Log into NeetCode and press Enter in the terminal.
-If the CLI says you are still signed out, complete login in the browser window and press Enter again.
+The repo also includes an older CLI implementation for syncing and reporting progress from the terminal.
 
-## Run Sync (On Demand)
+CLI capabilities:
 
-```bash
-nclc-sync sync --browser-channel msedge
-```
+- pulls solved LeetCode problems
+- reads completed NeetCode problems
+- matches problems by normalized title
+- outputs unique totals and breakdowns
+- writes a JSON sync report to disk
 
-If sync errors with a NeetCode sign-in message, your saved session expired; run `auth-neetcode` again.
+Main package:
 
-Optional flags:
-- `--profile-dir .auth/neetcode_profile`
-- `--storage-state .auth/neetcode_storage_state.json`
-- `--neetcode-export-file .auth/neetcode_completed.json` (skip Playwright entirely)
-- `--output data/last_sync.json`
-- `--browser-channel chrome` (or `msedge`)
-- `--headful`
-- `--top-topics 25`
+- `nclc_tracker/`
 
-## NeetCode Without Playwright
+## Repo Layout
 
-If Playwright login is flaky, export your solved map directly from your normal browser:
+- `chrome_extension/` Chrome/Edge extension source
+- `nclc_tracker/` Python CLI package
+- `tests/` Python test files
+- `dist/` local build artifacts such as packaged extension zips
 
-1. Open `https://neetcode.io` while logged in.
-2. Open DevTools Console.
-3. Run:
+## Notes
 
-```js
-copy(localStorage.getItem("completed-problem-list"))
-```
-
-4. Paste into `.auth/neetcode_completed.json`
-5. Run sync with:
-
-```bash
-nclc-sync sync --neetcode-export-file .auth/neetcode_completed.json
-```
-
-## Output
-
-- CLI summary with totals + breakdowns.
-- JSON report saved to `data/last_sync.json` by default.
+- Local screenshots and generated release zips are ignored in Git going forward.
+- Packaged extension artifacts are kept locally under `dist/` and should be uploaded to the Chrome Web Store manually when needed.
