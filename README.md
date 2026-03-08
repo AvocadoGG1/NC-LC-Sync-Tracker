@@ -25,10 +25,6 @@ The extension lives in `chrome_extension/` and is the only maintained product in
 
 - `chrome_extension/README.md` extension usage and developer-mode install
 
-## Packaging
-
-Packaged extension zips are created locally in `dist/` and are intentionally ignored by Git.
-
 ## Notes
 
 - Local screenshots are ignored by Git.
