@@ -12,3 +12,11 @@ dist/*.zip
 Screenshot *.png
 Screenshot *.jpg
 Screenshot *.jpeg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+.idea/
+.vscode/
