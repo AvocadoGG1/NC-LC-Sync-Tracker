@@ -24,9 +24,6 @@ The extension lives in `chrome_extension/` and is the only maintained product in
 ## Docs
 
 - `chrome_extension/README.md` extension usage and developer-mode install
-- `chrome_extension/PRIVACY_POLICY.md` privacy policy draft
-- `chrome_extension/STORE_LISTING_COPY.md` Chrome Web Store listing text
-- `chrome_extension/STORE_SUBMISSION_CHECKLIST.md` release checklist
 
 ## Packaging
 

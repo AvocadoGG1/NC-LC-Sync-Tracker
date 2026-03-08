@@ -39,18 +39,6 @@ After reloading the extension:
    - NeetCode raw refs/matched/unresolved line
 3. If unresolved refs appear, save a manual mapping, verify sync reruns, and confirm the mapping now appears under **Saved Mappings** where it can also be removed later.
 
-## Chrome Web Store Prep
-
-- Host a privacy policy page before submission.
-- Capture screenshots of the popup with totals, diagnostics, and manual mappings visible.
-- Test in both Chrome and Edge with fresh browser sessions.
-- Use `andrewleopold1@gmail.com` as the support contact in the store listing and privacy policy.
-- Use `STORE_LISTING_COPY.md` for the listing text, reviewer notes, and permission explanations.
-
-## Privacy Policy
-
-Draft policy text is available in `PRIVACY_POLICY.md`. Host that content on a public page and use that URL in the Chrome Web Store submission form.
-
 ## Notes
 
 - The extension opens background tabs during sync and closes them automatically.
