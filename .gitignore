@@ -1,22 +1,6 @@
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-*.egg-info/
-.venv/
-venv/
-.env
-.auth/
-data/
 dist/*.zip
 Screenshot *.png
 Screenshot *.jpg
 Screenshot *.jpeg
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-coverage.xml
-htmlcov/
 .idea/
 .vscode/
