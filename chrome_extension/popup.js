@@ -1,35 +1,25 @@
 const syncBtn = document.getElementById("syncBtn");
-const checkAuthBtn = document.getElementById("checkAuthBtn");
 const copyDebugBtn = document.getElementById("copyDebugBtn");
 const statusEl = document.getElementById("status");
 const totalsEl = document.getElementById("totals");
-const trackerEl = document.getElementById("tracker");
 const mappingSectionEl = document.getElementById("mappingSection");
+const savedMappingBlockEl = document.getElementById("savedMappingBlock");
+const savedMappingListEl = document.getElementById("savedMappingList");
+const unresolvedMappingBlockEl = document.getElementById("unresolvedMappingBlock");
 const mappingListEl = document.getElementById("mappingList");
 const diagHealthEl = document.getElementById("diagHealth");
-const diagLeetCodeEl = document.getElementById("diagLeetCode");
-const diagNeetCodeEl = document.getElementById("diagNeetCode");
-const diagNeetCodeGapEl = document.getElementById("diagNeetCodeGap");
+const diagNeetCodeRefsEl = document.getElementById("diagNeetCodeRefs");
 const detailsOutput = document.getElementById("detailsOutput");
 
 const uniqueSolvedEl = document.getElementById("uniqueSolved");
 const leetcodeSolvedEl = document.getElementById("leetcodeSolved");
 const neetcodeSolvedEl = document.getElementById("neetcodeSolved");
 const bothSolvedEl = document.getElementById("bothSolved");
-const currentStreakEl = document.getElementById("currentStreak");
-const longestStreakEl = document.getElementById("longestStreak");
-const activeDaysEl = document.getElementById("activeDays");
-const solvedTodayEl = document.getElementById("solvedToday");
 let isSyncing = false;
-let isCheckingAuth = false;
 let lastDiagnostics = null;
 
 syncBtn.addEventListener("click", async () => {
   await runSync();
-});
-
-checkAuthBtn.addEventListener("click", async () => {
-  await runCheckAuth();
 });
 
 copyDebugBtn.addEventListener("click", async () => {
@@ -45,7 +35,7 @@ async function init() {
   if (response?.ok && response.result) {
     renderResult(response.result, true);
   }
-  await refreshDiagnostics(false);
+  await refreshDiagnostics();
 }
 
 async function runSync() {
@@ -59,7 +49,7 @@ async function runSync() {
       throw new Error(response?.error || "Unknown sync error.");
     }
     renderResult(response.result, false);
-    await refreshDiagnostics(false);
+    await refreshDiagnostics();
     setStatus("Sync completed.");
   } catch (error) {
     setStatus(`Sync failed: ${String(error?.message || error)}`);
@@ -76,19 +66,11 @@ function renderResult(result, fromCache) {
   neetcodeSolvedEl.textContent = String(totals.neetcodeCompleted ?? 0);
   bothSolvedEl.textContent = String(totals.both ?? 0);
   totalsEl.classList.remove("hidden");
-
-  const tracker = result?.tracker || {};
-  currentStreakEl.textContent = String(tracker.currentStreak ?? 0);
-  longestStreakEl.textContent = String(tracker.longestStreak ?? 0);
-  activeDaysEl.textContent = String(tracker.activeDays ?? 0);
-  solvedTodayEl.textContent = tracker.solvedToday ? "Yes" : "No";
-  trackerEl.classList.remove("hidden");
   renderMappingSection(result?.mapping || {});
 
   const details = {
     generatedAt: result.generatedAt || null,
     totals: result.totals || {},
-    tracker,
     mapping: result?.mapping || {},
     unresolvedNeetcodeRefs: result?.sets?.neetcodeUnresolvedRefs || [],
     note: fromCache ? "Loaded from previous sync result." : "Fresh sync result."
@@ -96,11 +78,8 @@ function renderResult(result, fromCache) {
   detailsOutput.textContent = JSON.stringify(details, null, 2);
 }
 
-async function refreshDiagnostics(includeAuth) {
-  const response = await sendMessage({
-    type: "getDiagnostics",
-    includeAuth: Boolean(includeAuth)
-  });
+async function refreshDiagnostics() {
+  const response = await sendMessage({ type: "getDiagnostics" });
   if (!response?.ok) {
     throw new Error(response?.error || "Could not load diagnostics.");
   }
@@ -111,7 +90,7 @@ async function refreshDiagnostics(includeAuth) {
 function renderDiagnostics(diagnostics) {
   if (!diagnostics) {
     diagHealthEl.textContent = "Last sync: unknown";
-    diagNeetCodeGapEl.textContent = "NeetCode count gap: unknown";
+    diagNeetCodeRefsEl.textContent = "NeetCode refs: unknown";
     return;
   }
 
@@ -130,102 +109,29 @@ function renderDiagnostics(diagnostics) {
       errorSuffix;
   }
 
-  if (diagnostics.auth) {
-    renderAuthStatus(diagnostics.auth);
-  }
-
-  renderNeetCodeGap(diagnostics);
+  renderNeetCodeRefs(diagnostics);
 }
 
-function renderAuthStatus(auth) {
-  if (!auth) return;
-
-  const lc = auth.leetcode || null;
-  if (!lc) {
-    diagLeetCodeEl.textContent = "LeetCode auth: unknown";
-  } else if (!lc.ok) {
-    diagLeetCodeEl.textContent = `LeetCode auth: error (${lc.error || "unknown"})`;
-  } else if (!lc.signedIn) {
-    diagLeetCodeEl.textContent = "LeetCode auth: signed out";
-  } else {
-    diagLeetCodeEl.textContent = `LeetCode auth: signed in (${lc.username || "unknown"})`;
-  }
-
-  const nc = auth.neetcode || null;
-  if (!nc) {
-    diagNeetCodeEl.textContent = "NeetCode auth: unknown";
-  } else if (!nc.ok) {
-    diagNeetCodeEl.textContent = `NeetCode auth: error (${nc.error || "unknown"})`;
-  } else if (!nc.signedIn) {
-    const reason = nc.reason ? ` (${nc.reason})` : "";
-    diagNeetCodeEl.textContent = `NeetCode auth: signed out${reason}`;
-  } else {
-    diagNeetCodeEl.textContent = `NeetCode auth: signed in (${Number(nc.userSolvedCount || 0)} solved)`;
-  }
-}
-
-function renderNeetCodeGap(diagnostics) {
-  const leaderboardCount = Number(diagnostics?.auth?.neetcode?.userSolvedCount || 0);
+function renderNeetCodeRefs(diagnostics) {
   const rawRefCount = Number(diagnostics?.lastSyncSummary?.neetcodeRawRefCount || 0);
   const matchedRefCount = Number(diagnostics?.lastSyncSummary?.neetcodeMatchedRefCount || 0);
+  const unresolvedCount = Number(diagnostics?.lastSyncSummary?.unresolvedCount || 0);
 
   if (!diagnostics?.lastSyncSummary) {
-    diagNeetCodeGapEl.textContent = "NeetCode count gap: no sync summary yet";
+    diagNeetCodeRefsEl.textContent = "NeetCode refs: no sync summary yet";
     return;
   }
 
-  if (!diagnostics?.auth?.neetcode?.signedIn) {
-    diagNeetCodeGapEl.textContent = `NeetCode count gap: raw refs ${rawRefCount}, matched ${matchedRefCount}`;
-    return;
-  }
-
-  const difference = leaderboardCount - rawRefCount;
-  const label = difference === 0 ? "aligned" : difference > 0 ? `+${difference}` : String(difference);
-  diagNeetCodeGapEl.textContent =
-    `NeetCode count gap: leaderboard ${leaderboardCount}, raw refs ${rawRefCount}, matched ${matchedRefCount}, diff ${label}`;
-}
-
-async function runCheckAuth() {
-  if (isCheckingAuth || isSyncing) return;
-  isCheckingAuth = true;
-  checkAuthBtn.disabled = true;
-  setStatus("Checking auth...");
-  try {
-    const response = await sendMessage({ type: "checkAuth" });
-    if (!response?.ok) {
-      throw new Error(response?.error || "Auth check failed.");
-    }
-
-    const auth = response.result || null;
-    if (!lastDiagnostics || typeof lastDiagnostics !== "object") {
-      lastDiagnostics = {
-        generatedAt: new Date().toISOString(),
-        health: null,
-        auth
-      };
-    } else {
-      lastDiagnostics = {
-        ...lastDiagnostics,
-        auth
-      };
-    }
-
-    renderAuthStatus(auth);
-    setStatus("Auth check completed.");
-  } catch (error) {
-    setStatus(`Auth check failed: ${String(error?.message || error)}`);
-  } finally {
-    checkAuthBtn.disabled = false;
-    isCheckingAuth = false;
-  }
+  diagNeetCodeRefsEl.textContent =
+    `NeetCode refs: raw ${rawRefCount}, matched ${matchedRefCount}, unresolved ${unresolvedCount}`;
 }
 
 async function copyDebugReport() {
-  if (isSyncing || isCheckingAuth) return;
+  if (isSyncing) return;
   copyDebugBtn.disabled = true;
   setStatus("Building debug report...");
   try {
-    await refreshDiagnostics(true);
+    await refreshDiagnostics();
     const payload = JSON.stringify(lastDiagnostics || {}, null, 2);
     const copied = await copyToClipboard(payload);
     if (!copied) {
@@ -270,11 +176,50 @@ async function copyToClipboard(text) {
 function renderMappingSection(mapping) {
   const unresolvedDetails = Array.isArray(mapping?.unresolvedDetails) ? mapping.unresolvedDetails : [];
   const manualMappings = mapping?.manualMappings || {};
+  const savedMappings = Object.entries(manualMappings).sort((a, b) => a[0].localeCompare(b[0]));
 
+  savedMappingListEl.innerHTML = "";
   mappingListEl.innerHTML = "";
-  if (!unresolvedDetails.length) {
+  savedMappingBlockEl.classList.add("hidden");
+  unresolvedMappingBlockEl.classList.add("hidden");
+
+  if (!savedMappings.length && !unresolvedDetails.length) {
     mappingSectionEl.classList.add("hidden");
     return;
+  }
+
+  savedMappings.forEach(([key, title]) => {
+    const wrapper = document.createElement("div");
+    wrapper.className = "mapping-item";
+
+    const keyEl = document.createElement("div");
+    keyEl.className = "mapping-meta";
+    keyEl.textContent = key;
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "mapping-title";
+    titleEl.textContent = title;
+
+    const actions = document.createElement("div");
+    actions.className = "mapping-actions";
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.className = "delete-btn";
+    deleteBtn.type = "button";
+    deleteBtn.textContent = "Remove";
+    deleteBtn.addEventListener("click", async () => {
+      await deleteMapping(key, deleteBtn);
+    });
+
+    actions.appendChild(deleteBtn);
+    wrapper.appendChild(keyEl);
+    wrapper.appendChild(titleEl);
+    wrapper.appendChild(actions);
+    savedMappingListEl.appendChild(wrapper);
+  });
+
+  if (savedMappings.length) {
+    savedMappingBlockEl.classList.remove("hidden");
   }
 
   unresolvedDetails.forEach((item, idx) => {
@@ -322,23 +267,16 @@ function renderMappingSection(mapping) {
 
     actions.appendChild(saveBtn);
 
-    if (manualMappings[item.key]) {
-      const deleteBtn = document.createElement("button");
-      deleteBtn.className = "delete-btn";
-      deleteBtn.type = "button";
-      deleteBtn.textContent = "Remove";
-      deleteBtn.addEventListener("click", async () => {
-        await deleteMapping(item.ref, deleteBtn);
-      });
-      actions.appendChild(deleteBtn);
-    }
-
     wrapper.appendChild(refLink);
     wrapper.appendChild(input);
     wrapper.appendChild(datalist);
     wrapper.appendChild(actions);
     mappingListEl.appendChild(wrapper);
   });
+
+  if (unresolvedDetails.length) {
+    unresolvedMappingBlockEl.classList.remove("hidden");
+  }
 
   mappingSectionEl.classList.remove("hidden");
 }

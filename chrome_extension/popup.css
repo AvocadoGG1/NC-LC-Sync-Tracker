@@ -59,34 +59,28 @@ button:disabled {
   gap: 8px;
 }
 
-.totals div,
-.tracker div {
+.totals div {
   border: 1px solid rgba(130, 148, 192, 0.25);
   border-radius: 8px;
   padding: 8px 10px;
   background: rgba(14, 24, 43, 0.7);
 }
 
-.totals span,
-.tracker span {
+.totals span {
   display: block;
   font-size: 11px;
   color: #9fb0d4;
 }
 
-.totals strong,
-.tracker strong {
+.totals strong {
   font-size: 18px;
 }
 
-.tracker {
-  margin-top: 8px;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+.mappings {
+  margin-top: 10px;
 }
 
-.mappings {
+.mapping-block + .mapping-block {
   margin-top: 10px;
 }
 
@@ -94,6 +88,12 @@ button:disabled {
 .diagnostics h2 {
   margin: 0 0 6px;
   font-size: 13px;
+}
+
+.mapping-subtitle {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: #d9e4ff;
 }
 
 .mapping-list {
@@ -117,6 +117,20 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mapping-meta {
+  font-size: 11px;
+  color: #9fb0d4;
+  margin-bottom: 4px;
+  word-break: break-word;
+}
+
+.mapping-title {
+  font-size: 13px;
+  color: #f4f7fb;
+  font-weight: 600;
+  word-break: break-word;
 }
 
 .mapping-input {
@@ -171,11 +185,6 @@ button:disabled {
   border-radius: 8px;
   padding: 7px 8px;
   font-size: 12px;
-}
-
-#checkAuthBtn {
-  background: #60a5fa;
-  color: #071f3f;
 }
 
 #copyDebugBtn {

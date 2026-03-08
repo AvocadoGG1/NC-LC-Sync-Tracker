@@ -1,5 +1,4 @@
 const SYNC_RESULT_KEY = "lastSyncResult";
-const TRACKER_STATE_KEY = "syncTrackerState";
 const MANUAL_MAPPINGS_KEY = "manualRefMappings";
 const SYNC_HEALTH_KEY = "lastSyncHealth";
 const LEETCODE_PROBLEMSET_URL = "https://leetcode.com/problemset/";
@@ -36,14 +35,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message?.type === "getDiagnostics") {
-    getDiagnostics(Boolean(message?.includeAuth))
-      .then((result) => sendResponse({ ok: true, result }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
-    return true;
-  }
-
-  if (message?.type === "checkAuth") {
-    runAuthCheck()
+    getDiagnostics()
       .then((result) => sendResponse({ ok: true, result }))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
@@ -81,10 +73,8 @@ async function runSync() {
       manualMappings
     };
 
-    const tracker = await updateTracker(report?.totals?.uniqueSolved || 0);
     const result = {
       ...report,
-      tracker,
       generatedAt: new Date().toISOString()
     };
 
@@ -143,12 +133,11 @@ async function writeSyncHealth({ status, startedAt, endedAt, durationMs, error, 
   return next;
 }
 
-async function getDiagnostics(includeAuth = false) {
+async function getDiagnostics() {
   const data = await chrome.storage.local.get([
     SYNC_HEALTH_KEY,
     SYNC_RESULT_KEY,
-    MANUAL_MAPPINGS_KEY,
-    TRACKER_STATE_KEY
+    MANUAL_MAPPINGS_KEY
   ]);
 
   const lastResult = data?.[SYNC_RESULT_KEY] || null;
@@ -161,13 +150,8 @@ async function getDiagnostics(includeAuth = false) {
     extensionVersion: chrome.runtime.getManifest().version,
     health: data?.[SYNC_HEALTH_KEY] || null,
     lastSyncSummary: summarizeLastSync(lastResult),
-    trackerSummary: summarizeTrackerState(data?.[TRACKER_STATE_KEY] || null),
     manualMappingCount: mappingCount
   };
-
-  if (includeAuth) {
-    diagnostics.auth = await runAuthCheck();
-  }
 
   return diagnostics;
 }
@@ -182,87 +166,6 @@ function summarizeLastSync(result) {
     neetcodeRawRefCount: Number(result?.mapping?.neetcodeRawRefCount || 0),
     neetcodeMatchedRefCount: Number(result?.mapping?.neetcodeMatchedRefCount || 0)
   };
-}
-
-function summarizeTrackerState(rawState) {
-  if (!rawState || typeof rawState !== "object") return null;
-  const active = normalizeActiveDays(rawState?.activeDays);
-  return {
-    activeDays: Object.keys(active).length,
-    highestUniqueSolved: Number(rawState?.highestUniqueSolved || 0),
-    updatedAt: rawState?.updatedAt || null
-  };
-}
-
-async function runAuthCheck() {
-  const startedAt = Date.now();
-  const [leetcode, neetcode] = await Promise.all([checkLeetCodeAuth(), checkNeetCodeAuth()]);
-  return {
-    checkedAt: new Date().toISOString(),
-    durationMs: Date.now() - startedAt,
-    overallOk: Boolean(leetcode?.signedIn) && Boolean(neetcode?.signedIn),
-    leetcode,
-    neetcode
-  };
-}
-
-async function checkLeetCodeAuth() {
-  let tab = null;
-  try {
-    tab = await createHiddenTab(LEETCODE_PROBLEMSET_URL, "leetcode.com");
-    const [execResult] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: "MAIN",
-      func: checkLeetCodeAuthInPage
-    });
-    const result = execResult?.result;
-    if (!result?.ok) {
-      return {
-        ok: false,
-        signedIn: false,
-        error: result?.error || "LeetCode auth check failed in page script."
-      };
-    }
-    return {
-      ok: true,
-      signedIn: Boolean(result?.signedIn),
-      username: result?.username || null
-    };
-  } catch (error) {
-    return { ok: false, signedIn: false, error: String(error?.message || error) };
-  } finally {
-    await closeTabIfExists(tab?.id);
-  }
-}
-
-async function checkNeetCodeAuth() {
-  let tab = null;
-  try {
-    tab = await createHiddenTab(NEETCODE_PROFILE_URL, "neetcode.io");
-    const [execResult] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: "MAIN",
-      func: checkNeetCodeAuthInPage
-    });
-    const result = execResult?.result;
-    if (!result?.ok) {
-      return {
-        ok: false,
-        signedIn: false,
-        error: result?.error || "NeetCode auth check failed in page script."
-      };
-    }
-    return {
-      ok: true,
-      signedIn: Boolean(result?.signedIn),
-      userSolvedCount: Number(result?.userSolvedCount || 0),
-      reason: result?.reason || null
-    };
-  } catch (error) {
-    return { ok: false, signedIn: false, error: String(error?.message || error) };
-  } finally {
-    await closeTabIfExists(tab?.id);
-  }
 }
 
 async function readManualMappings() {
@@ -601,338 +504,6 @@ function buildReport({ leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs })
   };
 }
 
-async function updateTracker(uniqueSolved) {
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const todayKey = formatLocalDayKey(now);
-
-  const data = await chrome.storage.local.get(TRACKER_STATE_KEY);
-  const previousState = data?.[TRACKER_STATE_KEY] || {};
-
-  const byDay = { ...(previousState?.byDay || {}) };
-  const activeDays = normalizeActiveDays(previousState?.activeDays);
-
-  const previousHighest = Number(previousState?.highestUniqueSolved || 0);
-  const currentUnique = Number(uniqueSolved || 0);
-  const dayState = byDay[todayKey] || {};
-  const dayMax = Math.max(Number(dayState?.maxUniqueSolved || 0), currentUnique);
-
-  byDay[todayKey] = {
-    maxUniqueSolved: dayMax,
-    lastSyncAt: nowIso
-  };
-
-  let highestUniqueSolved = Math.max(previousHighest, dayMax);
-  if (dayMax > previousHighest) {
-    activeDays[todayKey] = true;
-    highestUniqueSolved = dayMax;
-  }
-
-  const nextState = {
-    byDay,
-    activeDays,
-    highestUniqueSolved,
-    updatedAt: nowIso
-  };
-  await chrome.storage.local.set({ [TRACKER_STATE_KEY]: nextState });
-
-  return summarizeTracker(nextState, todayKey);
-}
-
-function normalizeActiveDays(value) {
-  if (Array.isArray(value)) {
-    const out = {};
-    for (const day of value) {
-      const key = String(day || "").trim();
-      if (key) out[key] = true;
-    }
-    return out;
-  }
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const [key, flag] of Object.entries(value)) {
-      if (flag) out[String(key)] = true;
-    }
-    return out;
-  }
-  return {};
-}
-
-function summarizeTracker(state, todayKey) {
-  const activeDayKeys = Object.keys(state?.activeDays || {}).sort();
-  const activeDaySet = new Set(activeDayKeys);
-
-  return {
-    today: todayKey,
-    solvedToday: activeDaySet.has(todayKey),
-    currentStreak: computeCurrentStreak(activeDaySet, todayKey),
-    longestStreak: computeLongestStreak(activeDayKeys),
-    activeDays: activeDayKeys.length,
-    highestUniqueSolved: Number(state?.highestUniqueSolved || 0)
-  };
-}
-
-function computeCurrentStreak(activeDaySet, todayKey) {
-  let count = 0;
-  let cursor = todayKey;
-  while (activeDaySet.has(cursor)) {
-    count += 1;
-    cursor = shiftDayKey(cursor, -1);
-  }
-  return count;
-}
-
-function computeLongestStreak(sortedDayKeys) {
-  if (!sortedDayKeys.length) return 0;
-  let best = 1;
-  let run = 1;
-
-  for (let i = 1; i < sortedDayKeys.length; i += 1) {
-    const expected = shiftDayKey(sortedDayKeys[i - 1], 1);
-    if (sortedDayKeys[i] === expected) {
-      run += 1;
-      if (run > best) best = run;
-    } else {
-      run = 1;
-    }
-  }
-  return best;
-}
-
-function formatLocalDayKey(date) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function shiftDayKey(dayKey, deltaDays) {
-  const base = new Date(`${dayKey}T12:00:00`);
-  base.setDate(base.getDate() + deltaDays);
-  return formatLocalDayKey(base);
-}
-
-async function checkLeetCodeAuthInPage() {
-  try {
-    const query = `
-      query globalData {
-        userStatus {
-          isSignedIn
-          username
-        }
-      }
-    `;
-    const response = await fetch("https://leetcode.com/graphql/", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      credentials: "include",
-      body: JSON.stringify({
-        query,
-        variables: {}
-      })
-    });
-    if (!response.ok) {
-      throw new Error(`LeetCode auth query failed: ${response.status}`);
-    }
-    const json = await response.json();
-    const user = json?.data?.userStatus || null;
-    return {
-      ok: true,
-      signedIn: Boolean(user?.isSignedIn),
-      username: user?.username || null
-    };
-  } catch (error) {
-    return { ok: false, error: String(error?.message || error) };
-  }
-}
-
-async function checkNeetCodeAuthInPage() {
-  try {
-    function decodeJwtPayload(token) {
-      try {
-        const parts = String(token || "").split(".");
-        if (parts.length < 2) return null;
-        const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-        const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
-        const json = atob(padded);
-        return JSON.parse(json);
-      } catch (_error) {
-        return null;
-      }
-    }
-
-    function parseExpirationMs(token, fallbackExpirationTime) {
-      const payload = decodeJwtPayload(token);
-      if (payload?.exp) return Number(payload.exp) * 1000;
-      if (fallbackExpirationTime) {
-        const numeric = Number(fallbackExpirationTime);
-        if (!Number.isNaN(numeric) && numeric > 0) return numeric;
-        const parsed = Date.parse(fallbackExpirationTime);
-        if (!Number.isNaN(parsed)) return parsed;
-      }
-      return 0;
-    }
-
-    async function readFirebaseAuthCandidates() {
-      function parseApiKeyFromRow(row, value) {
-        if (value?.apiKey) return String(value.apiKey);
-        const rawKey = String(row?.fbase_key || row?.key || "");
-        const match = rawKey.match(/^firebase:authUser:([^:]+):/);
-        return match ? String(match[1]) : "";
-      }
-
-      return new Promise((resolve) => {
-        const req = indexedDB.open("firebaseLocalStorageDb");
-        req.onerror = () => resolve([]);
-        req.onsuccess = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains("firebaseLocalStorage")) {
-            resolve([]);
-            return;
-          }
-          const tx = db.transaction("firebaseLocalStorage", "readonly");
-          const store = tx.objectStore("firebaseLocalStorage");
-          const allReq = store.getAll();
-          allReq.onerror = () => resolve([]);
-          allReq.onsuccess = () => {
-            const now = Date.now();
-            const candidates = [];
-            for (const row of allReq.result || []) {
-              const value = row?.value || row;
-              const idToken = value?.stsTokenManager?.accessToken;
-              if (idToken && String(idToken).startsWith("eyJ")) {
-                const expirationMs = parseExpirationMs(idToken, value?.stsTokenManager?.expirationTime);
-                const refreshToken = String(value?.stsTokenManager?.refreshToken || "");
-                const apiKey = parseApiKeyFromRow(row, value);
-                candidates.push({ idToken, refreshToken, apiKey, expirationMs });
-              }
-            }
-
-            const fresh = candidates
-              .filter((entry) => entry.expirationMs === 0 || entry.expirationMs > now - 60_000)
-              .sort((a, b) => b.expirationMs - a.expirationMs);
-            const stale = candidates
-              .filter((entry) => !(entry.expirationMs === 0 || entry.expirationMs > now - 60_000))
-              .sort((a, b) => b.expirationMs - a.expirationMs);
-
-            const ordered = [...fresh, ...stale];
-            const unique = [];
-            const seen = new Set();
-            for (const entry of ordered) {
-              if (seen.has(entry.idToken)) continue;
-              seen.add(entry.idToken);
-              unique.push(entry);
-            }
-            resolve(unique);
-          };
-        };
-      });
-    }
-
-    async function refreshIdToken(refreshToken, apiKey) {
-      const response = await fetch(
-        `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded"
-          },
-          body: new URLSearchParams({
-            grant_type: "refresh_token",
-            refresh_token: refreshToken
-          }).toString()
-        }
-      );
-      if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new Error(`Firebase token refresh failed: ${response.status} ${text}`);
-      }
-      const json = await response.json();
-      if (!json?.id_token) {
-        throw new Error("Firebase token refresh response missing id_token.");
-      }
-      return json.id_token;
-    }
-
-    async function callNeetCodeFunction(functionId, idToken) {
-      const response = await fetch("https://neetcode.io/api/callableFunctionHttp", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${idToken}`
-        },
-        credentials: "include",
-        body: JSON.stringify({ data: { functionId } })
-      });
-      if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new Error(`NeetCode callableFunctionHttp failed: ${response.status} ${text}`);
-      }
-      const json = await response.json();
-      return json?.data ?? {};
-    }
-
-    const authCandidates = await readFirebaseAuthCandidates();
-    if (!authCandidates.length) {
-      return {
-        ok: true,
-        signedIn: false,
-        reason: "firebase_token_not_found",
-        userSolvedCount: 0
-      };
-    }
-
-    let payload = null;
-    let lastError = null;
-    for (const candidate of authCandidates) {
-      try {
-        payload = await callNeetCodeFunction("getLeaderboardData", candidate.idToken);
-        lastError = null;
-        break;
-      } catch (error) {
-        const message = String(error?.message || error || "");
-        if (message.includes("401") && candidate.refreshToken && candidate.apiKey) {
-          try {
-            const refreshedIdToken = await refreshIdToken(candidate.refreshToken, candidate.apiKey);
-            payload = await callNeetCodeFunction("getLeaderboardData", refreshedIdToken);
-            lastError = null;
-            break;
-          } catch (refreshError) {
-            lastError = refreshError;
-            continue;
-          }
-        }
-        lastError = error;
-      }
-    }
-
-    if (payload == null) {
-      const msg = String(lastError?.message || lastError || "");
-      if (msg.includes("401")) {
-        return {
-          ok: true,
-          signedIn: false,
-          reason: "token_rejected",
-          userSolvedCount: 0
-        };
-      }
-      throw lastError || new Error("NeetCode auth check failed.");
-    }
-
-    const solved = Number(payload?.userSolvedCount || 0);
-    return {
-      ok: true,
-      signedIn: true,
-      reason: null,
-      userSolvedCount: Number.isFinite(solved) ? solved : 0
-    };
-  } catch (error) {
-    return { ok: false, error: String(error?.message || error) };
-  }
-}
-
 async function scrapeLeetCodeSolvedInPage() {
   try {
     const query = `
@@ -1060,6 +631,11 @@ async function scrapeNeetCodeCompletedInPage(leetcodeSlugToTitle) {
       return 0;
     }
 
+    function parseLastLoginMs(value) {
+      const numeric = Number(value?.metadata?.lastLoginAt || 0);
+      return Number.isFinite(numeric) ? numeric : 0;
+    }
+
     async function readFirebaseAuthCandidates() {
       function parseApiKeyFromRow(row, value) {
         if (value?.apiKey) return String(value.apiKey);
@@ -1091,19 +667,28 @@ async function scrapeNeetCodeCompletedInPage(leetcodeSlugToTitle) {
                 const expirationMs = parseExpirationMs(idToken, value?.stsTokenManager?.expirationTime);
                 const refreshToken = String(value?.stsTokenManager?.refreshToken || "");
                 const apiKey = parseApiKeyFromRow(row, value);
-                candidates.push({ idToken, refreshToken, apiKey, expirationMs });
+                const providerCount = Array.isArray(value?.providerData) ? value.providerData.length : 0;
+                const isAnonymous = Boolean(value?.isAnonymous) || providerCount === 0;
+                candidates.push({
+                  idToken,
+                  refreshToken,
+                  apiKey,
+                  expirationMs,
+                  tokenFresh: expirationMs === 0 || expirationMs > now - 60_000,
+                  providerCount,
+                  isAnonymous,
+                  lastLoginAtMs: parseLastLoginMs(value)
+                });
               }
             }
 
-            // Prefer non-expired tokens, newest first.
-            const fresh = candidates
-              .filter((entry) => entry.expirationMs === 0 || entry.expirationMs > now - 60_000)
-              .sort((a, b) => b.expirationMs - a.expirationMs);
-            const stale = candidates
-              .filter((entry) => !(entry.expirationMs === 0 || entry.expirationMs > now - 60_000))
-              .sort((a, b) => b.expirationMs - a.expirationMs);
-
-            const ordered = [...fresh, ...stale];
+            const ordered = [...candidates].sort((a, b) => {
+              if (a.isAnonymous !== b.isAnonymous) return Number(a.isAnonymous) - Number(b.isAnonymous);
+              if (a.providerCount !== b.providerCount) return b.providerCount - a.providerCount;
+              if (a.tokenFresh !== b.tokenFresh) return Number(b.tokenFresh) - Number(a.tokenFresh);
+              if (a.lastLoginAtMs !== b.lastLoginAtMs) return b.lastLoginAtMs - a.lastLoginAtMs;
+              return b.expirationMs - a.expirationMs;
+            });
             const unique = [];
             const seen = new Set();
             for (const entry of ordered) {
