@@ -9,6 +9,7 @@ const mappingListEl = document.getElementById("mappingList");
 const diagHealthEl = document.getElementById("diagHealth");
 const diagLeetCodeEl = document.getElementById("diagLeetCode");
 const diagNeetCodeEl = document.getElementById("diagNeetCode");
+const diagNeetCodeGapEl = document.getElementById("diagNeetCodeGap");
 const detailsOutput = document.getElementById("detailsOutput");
 
 const uniqueSolvedEl = document.getElementById("uniqueSolved");
@@ -110,6 +111,7 @@ async function refreshDiagnostics(includeAuth) {
 function renderDiagnostics(diagnostics) {
   if (!diagnostics) {
     diagHealthEl.textContent = "Last sync: unknown";
+    diagNeetCodeGapEl.textContent = "NeetCode count gap: unknown";
     return;
   }
 
@@ -131,6 +133,8 @@ function renderDiagnostics(diagnostics) {
   if (diagnostics.auth) {
     renderAuthStatus(diagnostics.auth);
   }
+
+  renderNeetCodeGap(diagnostics);
 }
 
 function renderAuthStatus(auth) {
@@ -158,6 +162,27 @@ function renderAuthStatus(auth) {
   } else {
     diagNeetCodeEl.textContent = `NeetCode auth: signed in (${Number(nc.userSolvedCount || 0)} solved)`;
   }
+}
+
+function renderNeetCodeGap(diagnostics) {
+  const leaderboardCount = Number(diagnostics?.auth?.neetcode?.userSolvedCount || 0);
+  const rawRefCount = Number(diagnostics?.lastSyncSummary?.neetcodeRawRefCount || 0);
+  const matchedRefCount = Number(diagnostics?.lastSyncSummary?.neetcodeMatchedRefCount || 0);
+
+  if (!diagnostics?.lastSyncSummary) {
+    diagNeetCodeGapEl.textContent = "NeetCode count gap: no sync summary yet";
+    return;
+  }
+
+  if (!diagnostics?.auth?.neetcode?.signedIn) {
+    diagNeetCodeGapEl.textContent = `NeetCode count gap: raw refs ${rawRefCount}, matched ${matchedRefCount}`;
+    return;
+  }
+
+  const difference = leaderboardCount - rawRefCount;
+  const label = difference === 0 ? "aligned" : difference > 0 ? `+${difference}` : String(difference);
+  diagNeetCodeGapEl.textContent =
+    `NeetCode count gap: leaderboard ${leaderboardCount}, raw refs ${rawRefCount}, matched ${matchedRefCount}, diff ${label}`;
 }
 
 async function runCheckAuth() {

@@ -76,6 +76,8 @@ async function runSync() {
       mappedByManual: mappingResult.mappedRefs.length,
       unresolvedCount: mappingResult.unresolvedRefs.length,
       unresolvedDetails: mappingResult.unresolvedDetails,
+      neetcodeRawRefCount: nc.rawRefCount,
+      neetcodeMatchedRefCount: nc.matchedRefCount,
       manualMappings
     };
 
@@ -176,7 +178,9 @@ function summarizeLastSync(result) {
     generatedAt: result.generatedAt || null,
     totals: result.totals || null,
     unresolvedCount: Number(result?.mapping?.unresolvedCount || 0),
-    mappedByManual: Number(result?.mapping?.mappedByManual || 0)
+    mappedByManual: Number(result?.mapping?.mappedByManual || 0),
+    neetcodeRawRefCount: Number(result?.mapping?.neetcodeRawRefCount || 0),
+    neetcodeMatchedRefCount: Number(result?.mapping?.neetcodeMatchedRefCount || 0)
   };
 }
 
@@ -339,7 +343,12 @@ async function collectNeetCodeSolved(leetcodeSlugToTitle) {
 
     const titles = new Set(execResult.result.titles || []);
     const unresolvedRefs = execResult.result.unresolvedRefs || [];
-    return { titles, unresolvedRefs };
+    return {
+      titles,
+      unresolvedRefs,
+      rawRefCount: Number(execResult.result.rawRefCount || 0),
+      matchedRefCount: Number(execResult.result.matchedRefCount || 0)
+    };
   } finally {
     await closeTabIfExists(tab.id);
   }
@@ -1254,6 +1263,7 @@ async function scrapeNeetCodeCompletedInPage(leetcodeSlugToTitle) {
     const refs = extractCompletedRefs(payload);
     const titles = [];
     const unresolvedRefs = [];
+    let matchedRefCount = 0;
 
     for (const ref of refs) {
       const keys = candidateKeysFromRef(ref);
@@ -1264,11 +1274,20 @@ async function scrapeNeetCodeCompletedInPage(leetcodeSlugToTitle) {
           break;
         }
       }
-      if (matched) titles.push(matched);
+      if (matched) {
+        titles.push(matched);
+        matchedRefCount += 1;
+      }
       else unresolvedRefs.push(ref);
     }
 
-    return { ok: true, titles: [...new Set(titles)], unresolvedRefs };
+    return {
+      ok: true,
+      titles: [...new Set(titles)],
+      unresolvedRefs,
+      rawRefCount: refs.length,
+      matchedRefCount
+    };
   } catch (error) {
     return { ok: false, error: String(error?.message || error) };
   }
