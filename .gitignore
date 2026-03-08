@@ -8,4 +8,7 @@ venv/
 .env
 .auth/
 data/
-
+dist/*.zip
+Screenshot *.png
+Screenshot *.jpg
+Screenshot *.jpeg
