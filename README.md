@@ -27,5 +27,4 @@ The extension lives in `chrome_extension/` and is the only maintained product in
 
 ## Notes
 
-- Local screenshots are ignored by Git.
 - The Chrome extension is the public/open-source artifact for this repo.
