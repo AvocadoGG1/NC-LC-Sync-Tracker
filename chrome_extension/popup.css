@@ -26,7 +26,6 @@ h1 {
 }
 
 button {
-  width: 100%;
   border: 0;
   border-radius: 10px;
   padding: 10px 12px;
@@ -40,6 +39,10 @@ button {
 button:disabled {
   cursor: not-allowed;
   opacity: 0.65;
+}
+
+.primary-btn {
+  width: 100%;
 }
 
 .status {
@@ -56,21 +59,134 @@ button:disabled {
   gap: 8px;
 }
 
-.totals div {
+.totals div,
+.tracker div {
   border: 1px solid rgba(130, 148, 192, 0.25);
   border-radius: 8px;
   padding: 8px 10px;
   background: rgba(14, 24, 43, 0.7);
 }
 
-.totals span {
+.totals span,
+.tracker span {
   display: block;
   font-size: 11px;
   color: #9fb0d4;
 }
 
-.totals strong {
+.totals strong,
+.tracker strong {
   font-size: 18px;
+}
+
+.tracker {
+  margin-top: 8px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.mappings {
+  margin-top: 10px;
+}
+
+.mappings h2,
+.diagnostics h2 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.mapping-list {
+  display: grid;
+  gap: 8px;
+}
+
+.mapping-item {
+  border: 1px solid rgba(130, 148, 192, 0.25);
+  border-radius: 8px;
+  padding: 8px;
+  background: rgba(14, 24, 43, 0.7);
+}
+
+.mapping-ref {
+  display: block;
+  font-size: 11px;
+  color: #d9e4ff;
+  text-decoration: none;
+  margin-bottom: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mapping-input {
+  width: 100%;
+  border: 1px solid rgba(130, 148, 192, 0.35);
+  border-radius: 8px;
+  background: rgba(6, 13, 25, 0.9);
+  color: #f4f7fb;
+  padding: 8px;
+  font-size: 12px;
+}
+
+.mapping-actions {
+  margin-top: 6px;
+  display: flex;
+  gap: 6px;
+}
+
+.mapping-actions button {
+  width: auto;
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 12px;
+  color: #062318;
+}
+
+.mapping-actions .delete-btn {
+  background: #f87171;
+  color: #3b0b0b;
+}
+
+.mapping-actions .save-btn {
+  background: #34d399;
+}
+
+.diagnostics {
+  margin-top: 10px;
+  border: 1px solid rgba(130, 148, 192, 0.25);
+  border-radius: 8px;
+  padding: 8px;
+  background: rgba(14, 24, 43, 0.7);
+}
+
+.diagnostic-actions {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.diagnostic-actions button {
+  flex: 1;
+  border-radius: 8px;
+  padding: 7px 8px;
+  font-size: 12px;
+}
+
+#checkAuthBtn {
+  background: #60a5fa;
+  color: #071f3f;
+}
+
+#copyDebugBtn {
+  background: #fbbf24;
+  color: #3a2b06;
+}
+
+.diag-line {
+  font-size: 12px;
+  color: #c8d4f0;
+  margin-top: 4px;
 }
 
 .details {

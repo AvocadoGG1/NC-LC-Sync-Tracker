@@ -8,6 +8,9 @@ Chrome extension (Manifest V3) for syncing solved problems between LeetCode and 
 - LeetCode solved data from GraphQL (`status: AC`).
 - NeetCode completed data from `getCompletedProblems` callable API.
 - Unique counting with dedupe by normalized title.
+- Personal streak tracker based on `uniqueSolved` increases by local day.
+- Manual mapping UI for unresolved NeetCode refs.
+- Diagnostics tools (`Check Auth`, `Copy Debug Report`).
 - Stores last sync result in extension local storage.
 
 ## Install (Developer Mode)
@@ -24,6 +27,7 @@ Chrome extension (Manifest V3) for syncing solved problems between LeetCode and 
    - `https://neetcode.io`
 2. Click the extension icon.
 3. Click **Run Sync**.
+4. If unresolved refs appear, map each ref to a LeetCode title and save.
 
 ## Notes
 

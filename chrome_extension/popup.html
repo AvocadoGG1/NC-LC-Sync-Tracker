@@ -10,7 +10,7 @@
     <main class="app">
       <h1>NC LC Sync</h1>
       <p class="hint">Sync unique solved problems across LeetCode and NeetCode.</p>
-      <button id="syncBtn" type="button">Run Sync</button>
+      <button id="syncBtn" class="primary-btn" type="button">Run Sync</button>
       <p id="status" class="status">Idle</p>
 
       <section id="totals" class="totals hidden">
@@ -18,6 +18,30 @@
         <div><span>LC</span><strong id="leetcodeSolved">0</strong></div>
         <div><span>NC</span><strong id="neetcodeSolved">0</strong></div>
         <div><span>Both</span><strong id="bothSolved">0</strong></div>
+      </section>
+
+      <section id="tracker" class="tracker hidden">
+        <div><span>Current Streak</span><strong id="currentStreak">0</strong></div>
+        <div><span>Longest Streak</span><strong id="longestStreak">0</strong></div>
+        <div><span>Active Days</span><strong id="activeDays">0</strong></div>
+        <div><span>Solved Today</span><strong id="solvedToday">No</strong></div>
+      </section>
+
+      <section id="mappingSection" class="mappings hidden">
+        <h2>Resolve Unmatched</h2>
+        <p class="hint">Map unresolved NeetCode refs to LeetCode titles.</p>
+        <div id="mappingList" class="mapping-list"></div>
+      </section>
+
+      <section class="diagnostics">
+        <h2>Diagnostics</h2>
+        <div class="diagnostic-actions">
+          <button id="checkAuthBtn" type="button">Check Auth</button>
+          <button id="copyDebugBtn" type="button">Copy Debug Report</button>
+        </div>
+        <div id="diagHealth" class="diag-line">Last sync: unknown</div>
+        <div id="diagLeetCode" class="diag-line">LeetCode auth: unknown</div>
+        <div id="diagNeetCode" class="diag-line">NeetCode auth: unknown</div>
       </section>
 
       <details class="details">
