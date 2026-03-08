@@ -1,5 +1,4 @@
-# AutomateNCandLCTracking
-
+# NC LC Sync Tracker
 Chrome extension for syncing solved problems across LeetCode and NeetCode.
 
 The extension lives in `chrome_extension/` and is the only maintained product in this repository.
