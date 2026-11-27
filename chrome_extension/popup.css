@@ -222,6 +222,22 @@ button:disabled {
   word-break: break-word;
 }
 
+.support {
+  margin-top: 12px;
+  text-align: center;
+}
+
+.support a {
+  font-size: 12px;
+  color: #9fb0d4;
+  text-decoration: none;
+}
+
+.support a:hover {
+  color: #f4f7fb;
+  text-decoration: underline;
+}
+
 .hidden {
   display: none;
 }

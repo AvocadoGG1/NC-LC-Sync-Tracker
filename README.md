@@ -31,3 +31,10 @@ The extension lives in `chrome_extension/` and is the only maintained product in
 ## Notes
 
 - The Chrome extension is the public/open-source artifact for this repo.
+
+## Publishing a release
+
+1. Bump `version` in `chrome_extension/manifest.json`.
+2. Run `python scripts/publish_cws.py upload --submit` to build the zip, upload it, and submit it for review.
+
+The script reads Chrome Web Store API credentials from `~/.config/nc-lc-sync/cws.json`, which lives outside the repo. See the top of `scripts/publish_cws.py` for the file's format.
