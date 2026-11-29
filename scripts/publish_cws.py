@@ -1,7 +1,8 @@
 """Build, upload and submit the extension to the Chrome Web Store (API v2).
 
 Usage:
-    python scripts/publish_cws.py build             # only build dist/NC-LC-Sync-Tracker-<version>.zip
+    python scripts/publish_cws.py auth --client-json <file>   # one-time sign-in, saves a refresh token
+    python scripts/publish_cws.py build            # only build dist/NC-LC-Sync-Tracker-<version>.zip
     python scripts/publish_cws.py status            # show the store's current status for the item
     python scripts/publish_cws.py upload            # build + upload the zip as a draft
     python scripts/publish_cws.py upload --submit   # build + upload + submit for review
@@ -56,8 +57,7 @@ def build() -> Path:
 
 
 def load_credentials() -> dict:
-    default = Path.home() / ".config" / "nc-lc-sync" / "cws.json"
-    path = Path(os.environ.get("CWS_CREDENTIALS", default))
+    path = credentials_path()
     if not path.exists():
         sys.exit(f"Credentials file not found: {path}\nSee the docstring at the top of this script.")
     creds = json.loads(path.read_text(encoding="utf-8"))
@@ -91,6 +91,80 @@ def access_token(creds: dict) -> str:
         "grant_type": "refresh_token",
     }).encode()
     return request("POST", TOKEN_URL, data=form, content_type="application/x-www-form-urlencoded")["access_token"]
+
+
+def credentials_path() -> Path:
+    return Path(os.environ.get("CWS_CREDENTIALS", Path.home() / ".config" / "nc-lc-sync" / "cws.json"))
+
+
+def authorize(client_json: str | None) -> None:
+    """One-time sign-in: gets a refresh token through a local loopback redirect and saves it."""
+    import http.server
+    import secrets
+    import webbrowser
+
+    path = credentials_path()
+    creds = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if client_json:
+        client = json.loads(Path(client_json).read_text(encoding="utf-8"))
+        client = client.get("installed") or client.get("web") or client
+        creds["client_id"], creds["client_secret"] = client["client_id"], client["client_secret"]
+    if not creds.get("client_id") or not creds.get("client_secret"):
+        sys.exit("Need client_id and client_secret: pass --client-json <downloaded client file>.")
+
+    state = secrets.token_urlsafe(16)
+    result: dict = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if query.get("state", [None])[0] == state:
+                result.update({k: v[0] for k, v in query.items()})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<p>Done. You can close this tab and return to the terminal.</p>")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    redirect_uri = f"http://127.0.0.1:{server.server_port}"
+    auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
+        "client_id": creds["client_id"],
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/chromewebstore",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    })
+    print(f"Opening your browser to sign in. If it doesn't open, visit:\n{auth_url}")
+    webbrowser.open(auth_url)
+    while "code" not in result and "error" not in result:
+        server.handle_request()
+    if "error" in result:
+        sys.exit(f"Sign-in failed: {result['error']}")
+
+    form = urllib.parse.urlencode({
+        "client_id": creds["client_id"],
+        "client_secret": creds["client_secret"],
+        "code": result["code"],
+        "grant_type": "authorization_code",
+        "redirect_uri": redirect_uri,
+    }).encode()
+    tokens = request("POST", TOKEN_URL, data=form, content_type="application/x-www-form-urlencoded")
+    if "refresh_token" not in tokens:
+        sys.exit("Google returned no refresh token. Remove the app's access at "
+                 "https://myaccount.google.com/permissions and run auth again.")
+    creds["refresh_token"] = tokens["refresh_token"]
+    creds.setdefault("item_id", DEFAULT_ITEM_ID)
+    creds.setdefault("publisher_id", "")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(creds, indent=2), encoding="utf-8")
+    print(f"Saved refresh token to {path}")
+    if not creds["publisher_id"]:
+        print("Still needed: add your publisher_id to that file (Developer Dashboard > Publisher > Settings).")
 
 
 def item_path(creds: dict) -> str:
@@ -127,10 +201,14 @@ def submit(creds: dict, token: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["build", "status", "upload"])
+    parser.add_argument("command", choices=["auth", "build", "status", "upload"])
     parser.add_argument("--submit", action="store_true", help="after uploading, submit for review")
+    parser.add_argument("--client-json", help="auth: OAuth client file downloaded from Google Cloud")
     args = parser.parse_args()
 
+    if args.command == "auth":
+        authorize(args.client_json)
+        return
     if args.command == "build":
         build()
         return
