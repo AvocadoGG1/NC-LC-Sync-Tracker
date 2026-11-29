@@ -14,9 +14,11 @@ Credentials are read from a JSON file outside the repo (never commit it):
       "client_id": "...apps.googleusercontent.com",
       "client_secret": "...",
       "refresh_token": "...",
-      "publisher_id": "...",
-      "item_id": "pdedoigfpdcedlgikgllcnfdpaghdhjo"
+      "publisher_id": "..."
     }
+
+The file is shared by every extension on the account. The item ID is DEFAULT_ITEM_ID below
+(override with CWS_ITEM_ID=<id>).
 """
 
 import argparse
@@ -64,7 +66,8 @@ def load_credentials() -> dict:
     missing = [k for k in ("client_id", "client_secret", "refresh_token", "publisher_id") if not creds.get(k)]
     if missing:
         sys.exit(f"Missing keys in {path}: {', '.join(missing)}")
-    creds.setdefault("item_id", DEFAULT_ITEM_ID)
+    # The credentials file is shared by every extension on the account; the item is per project.
+    creds["item_id"] = os.environ.get("CWS_ITEM_ID", DEFAULT_ITEM_ID)
     return creds
 
 
@@ -158,7 +161,7 @@ def authorize(client_json: str | None) -> None:
         sys.exit("Google returned no refresh token. Remove the app's access at "
                  "https://myaccount.google.com/permissions and run auth again.")
     creds["refresh_token"] = tokens["refresh_token"]
-    creds.setdefault("item_id", DEFAULT_ITEM_ID)
+    creds.pop("item_id", None)
     creds.setdefault("publisher_id", "")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(creds, indent=2), encoding="utf-8")
