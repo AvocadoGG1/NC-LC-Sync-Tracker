@@ -3,6 +3,7 @@ const MANUAL_MAPPINGS_KEY = "manualRefMappings";
 const SYNC_HEALTH_KEY = "lastSyncHealth";
 const LEETCODE_PROBLEMSET_URL = "https://leetcode.com/problemset/";
 const NEETCODE_PROFILE_URL = "https://neetcode.io/profile";
+let pendingMappingWrite = Promise.resolve();
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "runSync") {
@@ -173,12 +174,15 @@ async function readManualMappings() {
   const raw = data?.[MANUAL_MAPPINGS_KEY];
   if (!raw || typeof raw !== "object") return {};
 
-  const cleaned = {};
+  const cleaned = Object.create(null);
   for (const [key, title] of Object.entries(raw)) {
-    const normalizedKey = normalizeRefKey(key);
+    const legacyKey = normalizeRefKey(key);
+    const normalizedKey = isRelativeProblemRef(legacyKey) ? refToMappingKey(legacyKey) : legacyKey;
     const normalizedTitle = String(title || "").trim();
     if (!normalizedKey || !normalizedTitle) continue;
-    cleaned[normalizedKey] = normalizedTitle;
+    if (normalizedKey === legacyKey || !Object.hasOwn(cleaned, normalizedKey)) {
+      cleaned[normalizedKey] = normalizedTitle;
+    }
   }
   return cleaned;
 }
@@ -189,9 +193,7 @@ async function saveManualMapping(ref, title) {
   if (!mappingKey) throw new Error("Invalid ref: could not derive mapping key.");
   if (!cleanTitle) throw new Error("Title is required for manual mapping.");
 
-  const mappings = await readManualMappings();
-  mappings[mappingKey] = cleanTitle;
-  await chrome.storage.local.set({ [MANUAL_MAPPINGS_KEY]: mappings });
+  await updateManualMappings((mappings) => { mappings[mappingKey] = cleanTitle; });
   return { key: mappingKey, title: cleanTitle };
 }
 
@@ -199,10 +201,17 @@ async function deleteManualMapping(ref) {
   const mappingKey = refToMappingKey(ref);
   if (!mappingKey) return;
 
-  const mappings = await readManualMappings();
-  if (!(mappingKey in mappings)) return;
-  delete mappings[mappingKey];
-  await chrome.storage.local.set({ [MANUAL_MAPPINGS_KEY]: mappings });
+  await updateManualMappings((mappings) => { delete mappings[mappingKey]; });
+}
+
+function updateManualMappings(update) {
+  const write = pendingMappingWrite.then(async () => {
+    const mappings = await readManualMappings();
+    update(mappings);
+    await chrome.storage.local.set({ [MANUAL_MAPPINGS_KEY]: mappings });
+  });
+  pendingMappingWrite = write.catch(() => {});
+  return write;
 }
 
 async function collectLeetCodeSolved() {
@@ -237,20 +246,25 @@ async function collectNeetCodeSolved(leetcodeSlugToTitle) {
     const [execResult] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       world: "MAIN",
-      func: scrapeNeetCodeCompletedInPage,
-      args: [leetcodeSlugToTitle]
+      func: scrapeNeetCodeCompletedInPage
     });
     if (!execResult?.result?.ok) {
       throw new Error(execResult?.result?.error || "Failed to fetch NeetCode completed data.");
     }
 
-    const titles = new Set(execResult.result.titles || []);
-    const unresolvedRefs = execResult.result.unresolvedRefs || [];
+    const refs = execResult.result.refs;
+    const titles = new Set();
+    const unresolvedRefs = [];
+    for (const ref of refs) {
+      const key = refCandidateKeys(ref).find((candidate) => Object.hasOwn(leetcodeSlugToTitle, candidate));
+      if (key) titles.add(leetcodeSlugToTitle[key]);
+      else unresolvedRefs.push(ref);
+    }
     return {
       titles,
       unresolvedRefs,
-      rawRefCount: Number(execResult.result.rawRefCount || 0),
-      matchedRefCount: Number(execResult.result.matchedRefCount || 0)
+      rawRefCount: refs.length,
+      matchedRefCount: refs.length - unresolvedRefs.length
     };
   } finally {
     await closeTabIfExists(tab.id);
@@ -345,18 +359,24 @@ function normalizeRefKey(value) {
   return String(value || "").trim().toLowerCase();
 }
 
-function refCandidateKeys(ref) {
+function isRelativeProblemRef(value) {
+  return /^\/?problems\//i.test(value);
+}
+
+function refCandidateKeys(ref, includeTrailingSegment = false) {
   const out = [];
-  const value = String(ref || "").trim();
+  const value = normalizeRefKey(ref);
   if (!value) return out;
 
   out.push(value);
   try {
-    const parsed = new URL(value);
+    const parsed = isRelativeProblemRef(value) ? new URL(value, NEETCODE_PROFILE_URL) : new URL(value);
     const parts = parsed.pathname.split("/").filter(Boolean);
     const idx = parts.indexOf("problems");
     if (idx >= 0 && idx + 1 < parts.length) out.push(parts[idx + 1]);
-    if (parts.length) out.push(parts[parts.length - 1]);
+    if (parts.length && (idx < 0 || idx + 1 === parts.length || includeTrailingSegment)) {
+      out.push(parts[parts.length - 1]);
+    }
   } catch (_error) {
     // Not a URL; keep raw string.
   }
@@ -365,7 +385,7 @@ function refCandidateKeys(ref) {
 }
 
 function refToMappingKey(ref) {
-  const candidates = refCandidateKeys(ref).map((value) => normalizeRefKey(value)).filter(Boolean);
+  const candidates = refCandidateKeys(ref, true);
   if (!candidates.length) return "";
 
   const slugLike = candidates.find((value) => /^[a-z0-9][a-z0-9-]*$/.test(value));
@@ -389,7 +409,7 @@ function buildTitleIndex(leetcodeSlugToTitle) {
 }
 
 function suggestTitlesForRef(ref, titleIndex, maxResults = 8) {
-  const hints = refCandidateKeys(ref).map((value) => normalizeRefKey(value)).filter(Boolean);
+  const hints = refCandidateKeys(ref, true);
   if (!hints.length || !Array.isArray(titleIndex) || !titleIndex.length) return [];
 
   const scored = [];
@@ -435,7 +455,7 @@ function applyManualMappings({ unresolvedRefs, manualMappings, leetcodeSlugToTit
 
   for (const ref of unresolvedRefs || []) {
     const key = refToMappingKey(ref);
-    const mappedTitle = (key && manualMappings?.[key]) || "";
+    const mappedTitle = Object.hasOwn(manualMappings, key) ? manualMappings[key] : "";
     if (mappedTitle) {
       mappedTitles.add(mappedTitle);
       mappedRefs.push({ ref, key, title: mappedTitle });
@@ -547,12 +567,14 @@ async function scrapeLeetCodeSolvedInPage() {
       }
 
       const json = await response.json();
+      if (json?.errors?.length) {
+        throw new Error(`LeetCode GraphQL error: ${json.errors[0]?.message || "Request failed"}`);
+      }
       const block = json?.data?.problemsetQuestionList;
-      const questions = block?.questions || [];
-      return {
-        total: Number(block?.total || 0),
-        questions
-      };
+      if (!Array.isArray(block?.questions) || !Number.isInteger(block.total) || block.total < 0) {
+        throw new Error("LeetCode GraphQL returned an invalid question list.");
+      }
+      return block;
     }
 
     const solvedRows = [];
@@ -604,7 +626,7 @@ async function scrapeLeetCodeSolvedInPage() {
   }
 }
 
-async function scrapeNeetCodeCompletedInPage(leetcodeSlugToTitle) {
+async function scrapeNeetCodeCompletedInPage() {
   try {
     function decodeJwtPayload(token) {
       try {
@@ -782,25 +804,6 @@ async function scrapeNeetCodeCompletedInPage(leetcodeSlugToTitle) {
       return [...refs];
     }
 
-    function candidateKeysFromRef(ref) {
-      const out = [];
-      const value = String(ref || "").trim();
-      if (!value) return out;
-
-      out.push(value);
-      try {
-        const parsed = new URL(value);
-        const parts = parsed.pathname.split("/").filter(Boolean);
-        const idx = parts.indexOf("problems");
-        if (idx >= 0 && idx + 1 < parts.length) out.push(parts[idx + 1]);
-        else if (parts.length) out.push(parts[parts.length - 1]);
-      } catch (_error) {
-        // Not a URL, keep raw.
-      }
-
-      return [...new Set(out)];
-    }
-
     const authCandidates = await readFirebaseAuthCandidates();
     if (!authCandidates.length) {
       return {
@@ -845,34 +848,7 @@ async function scrapeNeetCodeCompletedInPage(leetcodeSlugToTitle) {
       throw lastError || new Error("Failed to call NeetCode API.");
     }
 
-    const refs = extractCompletedRefs(payload);
-    const titles = [];
-    const unresolvedRefs = [];
-    let matchedRefCount = 0;
-
-    for (const ref of refs) {
-      const keys = candidateKeysFromRef(ref);
-      let matched = null;
-      for (const key of keys) {
-        if (leetcodeSlugToTitle?.[key]) {
-          matched = leetcodeSlugToTitle[key];
-          break;
-        }
-      }
-      if (matched) {
-        titles.push(matched);
-        matchedRefCount += 1;
-      }
-      else unresolvedRefs.push(ref);
-    }
-
-    return {
-      ok: true,
-      titles: [...new Set(titles)],
-      unresolvedRefs,
-      rawRefCount: refs.length,
-      matchedRefCount
-    };
+    return { ok: true, refs: extractCompletedRefs(payload) };
   } catch (error) {
     return { ok: false, error: String(error?.message || error) };
   }
