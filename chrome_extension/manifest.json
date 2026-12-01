@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NC LC Sync Tracker",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Sync solved problems between NeetCode and LeetCode with unique counting.",
   "permissions": [
     "storage",
