@@ -37,10 +37,12 @@ After reloading the extension:
 2. Confirm the diagnostics section shows:
    - last sync health
    - NeetCode raw refs/matched/unresolved line
-3. If unresolved refs appear, save a manual mapping, verify sync reruns, and confirm the mapping now appears under **Saved Mappings** where it can also be removed later.
+3. If unresolved refs appear, save a manual mapping, verify the totals update immediately without a new sync, and confirm the mapping now appears under **Saved Mappings** where it can also be removed later.
 
 ## Notes
 
-- The extension opens background tabs during sync and closes them automatically.
+- Sync talks to both sites directly where it can, then tries tabs you already have open, and only then opens a background tab (closed automatically). The first sync after a browser restart usually needs a NeetCode tab.
+- The LeetCode problem catalog is cached for 24 hours and refreshed early when an unknown NeetCode problem appears.
+- A short-lived NeetCode token is kept in memory-only session storage until it expires or the browser closes.
 - If NeetCode token cannot be read, sign out/in on `neetcode.io` and retry.
-- If LeetCode returns zero unexpectedly, verify you are logged in on `leetcode.com`.
+- If sync says you are signed out of LeetCode, sign in on `leetcode.com` and retry.

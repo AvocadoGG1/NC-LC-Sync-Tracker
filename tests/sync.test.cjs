@@ -10,39 +10,52 @@ const twoSum = { title: "Two Sum", titleSlug: "two-sum" };
 const validAnagram = { title: "Valid Anagram", titleSlug: "valid-anagram" };
 const containsDuplicate = { title: "Contains Duplicate", titleSlug: "contains-duplicate" };
 
-function fixture({ completed = [], manualMappings = {}, graphQLError = false } = {}) {
+const HOUR_MS = 60 * 60 * 1000;
+
+function jwt(expirationMs) {
+  const payload = Buffer.from(JSON.stringify({ exp: Math.floor(expirationMs / 1000) })).toString("base64url");
+  return `eyJfixture.${payload}.signature`;
+}
+
+// `direct` controls what LeetCode answers to the worker itself; pages always get the normal reply.
+function fixture({
+  completed = [], manualMappings = {}, graphQLError = false, direct = {}, signedIn = true,
+  catalog = [twoSum, validAnagram, containsDuplicate], idToken = "eyJfixture", stsExtra = {},
+  hasAuth = true, openTabs = [], session = {}, rejectTokens = [], failuresBeforeSuccess = 0
+} = {}) {
   const storage = { manualRefMappings: manualMappings };
-  const tabs = new Map();
-  let nextId = 0;
+  const state = { completed, catalog, signedIn, requests: [], tabsCreated: 0, dbOpen: 0, peak: 0, failuresBeforeSuccess };
+  const tabs = new Map(openTabs.map((tab) => [tab.id, { status: "complete", active: false, ...tab }]));
+  let nextId = 100;
   let listener;
-  const chrome = {
-    runtime: { onMessage: { addListener: (handler) => { listener = handler; } } },
-    storage: { local: {
-      async get(keys) {
-        return structuredClone(Object.fromEntries([keys].flat().map((key) => [key, storage[key]])));
-      },
-      async set(values) { Object.assign(storage, structuredClone(values)); }
-    } },
-    tabs: {
-      async create({ url }) {
-        const tab = { id: ++nextId, url, status: "complete" };
-        tabs.set(tab.id, tab);
-        return tab;
-      },
-      async get(id) { return tabs.get(id); },
-      async remove(id) { tabs.delete(id); }
+  let active = 0;
+
+  const area = (values) => ({
+    async get(keys) {
+      return structuredClone(Object.fromEntries([keys].flat().map((key) => [key, values[key]])));
     },
-    scripting: {
-      async executeScript({ func, args = [] }) {
-        return [{ result: await func(...args) }];
-      }
-    }
+    async set(next) { Object.assign(values, structuredClone(next)); },
+    async remove(key) { delete values[key]; }
+  });
+  const event = () => {
+    const handlers = new Set();
+    return {
+      addListener: (handler) => handlers.add(handler),
+      removeListener: (handler) => handlers.delete(handler),
+      emit: (...args) => [...handlers].forEach((handler) => handler(...args)),
+      handlers
+    };
   };
+  const onUpdated = event();
+  const onRemoved = event();
+
   const indexedDB = {
     open() {
       const request = {};
-      const rows = { result: [{ value: { stsTokenManager: { accessToken: "eyJfixture" } } }] };
+      const rows = { result: hasAuth ? [{ value: { stsTokenManager: { accessToken: idToken, ...stsExtra }, apiKey: "key" } }] : [] };
+      state.dbOpen += 1;
       request.result = {
+        close: () => { state.dbOpen -= 1; },
         objectStoreNames: { contains: () => true },
         transaction: () => ({ objectStore: () => ({ getAll: () => {
           queueMicrotask(() => rows.onsuccess());
@@ -53,26 +66,91 @@ function fixture({ completed = [], manualMappings = {}, graphQLError = false } =
       return request;
     }
   };
-  async function fetch(url, { body }) {
+
+  const reply = (payload) => ({ ok: true, status: 200, json: async () => structuredClone(payload) });
+  const refuse = (status) => ({ ok: false, status, text: async () => "refused" });
+  const makeFetch = (from) => async (url, { body, headers }) => {
+    const request = { from, url };
+    state.requests.push(request);
     if (url === "https://leetcode.com/graphql/") {
-      const solved = JSON.parse(body).variables.filters.status === "AC";
-      const questions = solved ? [twoSum, validAnagram] : [twoSum, validAnagram, containsDuplicate];
-      const payload = graphQLError && solved
-        ? { errors: [{ message: "Fixture query failed" }] }
-        : { data: { problemsetQuestionList: { total: questions.length, questions } } };
-      return { ok: true, json: async () => payload };
+      const { filters, skip, limit } = JSON.parse(body).variables;
+      const solved = filters.status === "AC";
+      request.kind = solved ? "solved" : "catalog";
+      state.peak = Math.max(state.peak, ++active);
+      await new Promise((done) => setTimeout(done, 1));
+      active -= 1;
+      if (state.failuresBeforeSuccess > 0) {
+        state.failuresBeforeSuccess -= 1;
+        return refuse(429);
+      }
+      if (from === "worker" && direct.status) return refuse(direct.status);
+      if (graphQLError && solved) return reply({ errors: [{ message: "Fixture query failed" }] });
+      const isSignedIn = state.signedIn && !(from === "worker" && direct.signedOut);
+      const all = solved ? (isSignedIn ? [twoSum, validAnagram] : []) : state.catalog;
+      return reply({ data: {
+        userStatus: { isSignedIn },
+        problemsetQuestionList: { total: all.length, questions: all.slice(skip, skip + limit) }
+      } });
+    }
+    if (url.startsWith("https://securetoken.googleapis.com/")) {
+      request.kind = "refresh";
+      return reply({ id_token: jwt(Date.now() + HOUR_MS) });
     }
     assert.equal(url, "https://neetcode.io/api/callableFunctionHttp");
     assert.equal(JSON.parse(body).data.functionId, "getCompletedProblems");
-    return { ok: true, json: async () => ({ data: completed }) };
-  }
-  runInNewContext(workerSource, {
-    chrome, indexedDB, fetch, URL, atob, structuredClone,
-    setInterval: (callback) => setInterval(callback, 1), clearInterval
+    request.kind = "neetcode";
+    if (rejectTokens.includes(headers.Authorization.replace("Bearer ", ""))) return refuse(401);
+    return reply({ data: state.completed });
+  };
+
+  // Retry delays are shortened; everything longer (request and tab timeouts) keeps its length.
+  const globals = () => ({
+    URL, URLSearchParams, AbortController, atob, structuredClone, setInterval, clearInterval, clearTimeout,
+    setTimeout: (callback, ms) => setTimeout(callback, ms <= 5000 ? 1 : ms)
   });
+
+  const chrome = {
+    runtime: {
+      onMessage: { addListener: (handler) => { listener = handler; } },
+      getManifest: () => ({ version: "test" }),
+      getPlatformInfo: (callback) => callback({})
+    },
+    storage: { local: area(storage), session: area(session) },
+    tabs: {
+      onUpdated,
+      onRemoved,
+      async create({ url }) {
+        state.tabsCreated += 1;
+        const tab = { id: ++nextId, url, status: "loading", active: false };
+        tabs.set(tab.id, tab);
+        setTimeout(() => {
+          tab.status = "complete";
+          onUpdated.emit(tab.id, { status: "complete" }, { ...tab });
+        }, 2);
+        return { ...tab };
+      },
+      async query({ url, status }) {
+        return [...tabs.values()].filter((tab) => tab.url.startsWith(url.replace("*", "")) && tab.status === status);
+      },
+      async get(id) {
+        if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`);
+        return { ...tabs.get(id) };
+      },
+      async remove(id) { tabs.delete(id); }
+    },
+    scripting: {
+      // Like Chrome, serialize the function and run it in a context without the worker's globals.
+      async executeScript({ func, args = [] }) {
+        const page = { ...globals(), indexedDB, fetch: makeFetch("page") };
+        const result = await runInNewContext(`(${func})(...${JSON.stringify(args)})`, page);
+        return [{ result: structuredClone(result) }];
+      }
+    }
+  };
+  runInNewContext(workerSource, { ...globals(), chrome, fetch: makeFetch("worker") });
   return {
-    storage,
-    tabs,
+    storage, session, tabs, state, onUpdated, onRemoved,
+    count: (kind, from) => state.requests.filter((r) => r.kind === kind && (!from || r.from === from)).length,
     send: (message) => new Promise((resolve) => listener(message, {}, (reply) => resolve(structuredClone(reply))))
   };
 }
@@ -157,4 +235,142 @@ test("reports a LeetCode GraphQL error instead of accepting a zero-solved result
   assert.equal(storage.lastSyncHealth.status, "error");
   assert.equal(storage.lastSyncResult, undefined);
   assert.equal(tabs.size, 0);
+});
+
+test("reuses the cached catalog and token, so a repeat sync opens no tabs", async () => {
+  const f = fixture({ completed: ["two-sum"], idToken: jwt(Date.now() + HOUR_MS) });
+  const first = await f.send({ type: "runSync" });
+  assert.equal(first.ok, true);
+  assert.equal(f.count("catalog"), 1);
+  assert.equal(f.state.tabsCreated, 1); // NeetCode only, to read the token.
+  assert.equal(f.state.dbOpen, 0);
+
+  f.state.requests.length = 0;
+  const second = await f.send({ type: "runSync" });
+  assert.deepEqual(second.result.totals, first.result.totals);
+  assert.equal(f.state.tabsCreated, 1);
+  assert.deepEqual(f.state.requests.map((r) => `${r.from}:${r.kind}`).sort(), ["worker:neetcode", "worker:solved"]);
+  assert.equal(f.onUpdated.handlers.size + f.onRemoved.handlers.size, 0);
+});
+
+test("refetches the catalog when stale or when a new unknown ref appears, but only once per ref", async () => {
+  const f = fixture({ completed: ["two-sum"] });
+  await f.send({ type: "runSync" });
+  f.state.catalog = [...f.state.catalog, { title: "Brand New", titleSlug: "brand-new" }];
+  f.state.completed = ["brand-new", "never-on-leetcode"];
+  const { result } = await f.send({ type: "runSync" });
+  assert.deepEqual(result.sets.neetcodeOnly, ["Brand New"]);
+  assert.deepEqual(result.sets.neetcodeUnresolvedRefs, ["never-on-leetcode"]);
+  assert.equal(f.count("catalog"), 2);
+  await f.send({ type: "runSync" });
+  assert.equal(f.count("catalog"), 2);
+  f.storage.leetcodeCatalog.fetchedAt -= 25 * HOUR_MS;
+  await f.send({ type: "runSync" });
+  assert.equal(f.count("catalog"), 3);
+});
+
+test("pages through a large catalog with bounded concurrency", async () => {
+  const catalog = Array.from({ length: 1234 }, (_, i) => ({ title: `Problem ${i}`, titleSlug: `problem-${i}` }));
+  const f = fixture({ catalog });
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal(f.count("catalog"), 13);
+  assert.ok(f.state.peak > 1 && f.state.peak <= 6);
+  assert.equal(Object.keys(f.storage.leetcodeCatalog.slugToTitle).length, 1234 + 2);
+});
+
+test("retries rate-limited LeetCode requests", async () => {
+  const f = fixture({ failuresBeforeSuccess: 1 });
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal(f.count("solved", "worker"), 2);
+});
+
+for (const [name, direct] of [["is blocked", { status: 403 }], ["has no cookies", { signedOut: true }]]) {
+  test(`falls back to a tab when the worker's direct LeetCode request ${name}`, async () => {
+    const f = fixture({ direct });
+    const { result } = await f.send({ type: "runSync" });
+    assert.equal(result.totals.leetcodeSolved, 2);
+    assert.equal(f.count("solved", "worker"), 1);
+    assert.equal(f.count("solved", "page"), 1);
+    assert.equal(f.tabs.size, 0);
+  });
+}
+
+test("reuses open tabs and leaves them open", async () => {
+  const f = fixture({ direct: { status: 403 }, openTabs: [
+    { id: 1, url: "https://leetcode.com/problems/two-sum/" }, { id: 2, url: "https://neetcode.io/practice" }
+  ] });
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal(f.state.tabsCreated, 0);
+  assert.deepEqual([...f.tabs.keys()], [1, 2]);
+});
+
+test("reports signed-out sites and keeps the previous result", async () => {
+  const f = fixture();
+  await f.send({ type: "runSync" });
+  const before = structuredClone(f.storage.lastSyncResult);
+  f.state.signedIn = false;
+  const response = await f.send({ type: "runSync" });
+  assert.match(response.error, /signed out of LeetCode/);
+  assert.deepEqual(f.storage.lastSyncResult, before);
+  assert.equal(f.tabs.size, 0);
+
+  const nc = await fixture({ hasAuth: false }).send({ type: "runSync" });
+  assert.match(nc.error, /Could not read NeetCode Firebase auth token/);
+});
+
+test("refreshes an expired NeetCode token before using it", async () => {
+  const f = fixture({ idToken: jwt(Date.now() + 30_000), stsExtra: { refreshToken: "refresh" } });
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal(f.count("refresh"), 1);
+  assert.equal(f.count("neetcode"), 1);
+});
+
+test("recovers when the cached NeetCode token is rejected", async () => {
+  const bad = jwt(Date.now() + 2 * HOUR_MS);
+  const f = fixture({ rejectTokens: [bad], session: {
+    neetcodeIdToken: { idToken: bad, expirationMs: Date.now() + 2 * HOUR_MS }
+  } });
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal(f.count("neetcode", "worker"), 1);
+  assert.equal(f.count("neetcode", "page"), 1);
+  assert.equal(f.session.neetcodeIdToken, undefined);
+});
+
+test("applies mapping edits locally without any requests", async () => {
+  const f = fixture({ completed: ["duplicate-value"] });
+  const initial = await f.send({ type: "runSync" });
+  f.state.requests.length = 0;
+  const saved = await f.send({ type: "saveManualMapping", ref: "duplicate-value", title: "Contains Duplicate" });
+  assert.equal(saved.result.syncResult.totals.uniqueSolved, 3);
+  assert.deepEqual(f.storage.lastSyncResult, saved.result.syncResult);
+  assert.equal((await f.send({ type: "getDiagnostics" })).result.health.mappedByManual, 1);
+  const removed = await f.send({ type: "deleteManualMapping", ref: "duplicate-value" });
+  assert.deepEqual(removed.result.syncResult, initial.result);
+  assert.equal(f.state.requests.length, 0);
+});
+
+test("shares one run between overlapping sync requests and reports it as in flight", async () => {
+  const f = fixture();
+  const syncs = [f.send({ type: "runSync" }), f.send({ type: "runSync" })];
+  assert.deepEqual(await f.send({ type: "getSyncStatus" }), { ok: true, isSyncing: true });
+  const [a, b] = await Promise.all(syncs);
+  assert.deepEqual(a, b);
+  assert.equal(f.count("solved"), 1);
+  assert.equal((await f.send({ type: "getSyncStatus" })).isSyncing, false);
+});
+
+test("closes tabs orphaned by a killed worker unless the user is viewing them", async () => {
+  const f = fixture({ session: { temporaryTabIds: [7, 8, 9] }, openTabs: [
+    { id: 7, url: "https://example.com/" }, { id: 8, url: "https://example.com/", active: true }
+  ] });
+  await f.send({ type: "runSync" });
+  assert.deepEqual([...f.tabs.keys()], [8]);
+  assert.deepEqual(f.session.temporaryTabIds, []);
+});
+
+test("ignores response metadata and null flags when reading completed problems", async () => {
+  const f = fixture({ completed: { status: "ok", problems: { "two-sum": true, "valid-anagram": null, total: 1 } } });
+  const { result } = await f.send({ type: "runSync" });
+  assert.deepEqual(result.sets.both, ["Two Sum"]);
+  assert.equal(result.mapping.neetcodeRawRefCount, 1);
 });

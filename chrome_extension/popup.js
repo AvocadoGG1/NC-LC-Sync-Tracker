@@ -31,18 +31,42 @@ init().catch((error) => {
 });
 
 async function init() {
-  const response = await sendMessage({ type: "getLastSyncResult" });
-  if (response?.ok && response.result) {
-    renderResult(response.result, true);
+  const [resultResponse, diagResponse, statusResponse] = await Promise.all([
+    sendMessage({ type: "getLastSyncResult" }),
+    sendMessage({ type: "getDiagnostics" }),
+    sendMessage({ type: "getSyncStatus" }).catch(() => null)
+  ]);
+
+  if (resultResponse?.ok && resultResponse.result) {
+    renderResult(resultResponse.result, true);
   }
-  await refreshDiagnostics();
+  if (diagResponse?.ok) {
+    lastDiagnostics = diagResponse.result || null;
+    renderDiagnostics(lastDiagnostics);
+  }
+  if (statusResponse?.ok && statusResponse.isSyncing) {
+    await runSync();
+  } else if (!diagResponse?.ok) {
+    throw new Error(diagResponse?.error || "Could not load diagnostics.");
+  }
+}
+
+function setSyncUiState(syncing) {
+  isSyncing = Boolean(syncing);
+  syncBtn.disabled = isSyncing;
+  copyDebugBtn.disabled = isSyncing;
+  const mappingControls = mappingSectionEl.querySelectorAll(
+    ".save-btn, .delete-btn, .mapping-input"
+  );
+  mappingControls.forEach((el) => {
+    el.disabled = isSyncing;
+  });
 }
 
 async function runSync() {
   if (isSyncing) return;
-  isSyncing = true;
-  syncBtn.disabled = true;
-  setStatus("Syncing... this can take up to ~30s.");
+  setSyncUiState(true);
+  setStatus("Syncing LeetCode and NeetCode...");
   try {
     const response = await sendMessage({ type: "runSync" });
     if (!response?.ok) {
@@ -53,9 +77,9 @@ async function runSync() {
     setStatus("Sync completed.");
   } catch (error) {
     setStatus(`Sync failed: ${String(error?.message || error)}`);
+    await refreshDiagnostics().catch(() => {});
   } finally {
-    syncBtn.disabled = false;
-    isSyncing = false;
+    setSyncUiState(false);
   }
 }
 
@@ -141,7 +165,7 @@ async function copyDebugReport() {
   } catch (error) {
     setStatus(`Copy debug failed: ${String(error?.message || error)}`);
   } finally {
-    copyDebugBtn.disabled = false;
+    copyDebugBtn.disabled = isSyncing;
   }
 }
 
@@ -207,6 +231,7 @@ function renderMappingSection(mapping) {
     deleteBtn.className = "delete-btn";
     deleteBtn.type = "button";
     deleteBtn.textContent = "Remove";
+    deleteBtn.disabled = isSyncing;
     deleteBtn.addEventListener("click", async () => {
       await deleteMapping(key, deleteBtn);
     });
@@ -226,16 +251,14 @@ function renderMappingSection(mapping) {
     const wrapper = document.createElement("div");
     wrapper.className = "mapping-item";
 
-    const refLink = document.createElement("a");
-    refLink.className = "mapping-ref";
-    refLink.href = safeHref(item.ref);
-    refLink.target = "_blank";
-    refLink.rel = "noreferrer";
-    refLink.textContent = item.ref || "(empty ref)";
-    if (!refLink.href) {
-      refLink.removeAttribute("href");
-      refLink.removeAttribute("target");
-      refLink.removeAttribute("rel");
+    const href = safeHref(item.ref);
+    const refEl = document.createElement(href ? "a" : "span");
+    refEl.className = "mapping-ref";
+    refEl.textContent = item.ref || "(empty ref)";
+    if (href) {
+      refEl.href = href;
+      refEl.target = "_blank";
+      refEl.rel = "noopener noreferrer";
     }
 
     const input = document.createElement("input");
@@ -243,6 +266,7 @@ function renderMappingSection(mapping) {
     input.type = "text";
     input.placeholder = "LeetCode title (e.g. Contains Duplicate)";
     input.value = manualMappings[item.key] || "";
+    input.disabled = isSyncing;
 
     const datalistId = `mapping-suggestions-${idx}`;
     input.setAttribute("list", datalistId);
@@ -261,13 +285,14 @@ function renderMappingSection(mapping) {
     saveBtn.className = "save-btn";
     saveBtn.type = "button";
     saveBtn.textContent = "Save";
+    saveBtn.disabled = isSyncing;
     saveBtn.addEventListener("click", async () => {
       await saveMapping(item.ref, input.value, saveBtn);
     });
 
     actions.appendChild(saveBtn);
 
-    wrapper.appendChild(refLink);
+    wrapper.appendChild(refEl);
     wrapper.appendChild(input);
     wrapper.appendChild(datalist);
     wrapper.appendChild(actions);
@@ -285,7 +310,12 @@ function safeHref(value) {
   const candidate = String(value || "").trim();
   if (!candidate) return "";
   try {
-    const parsed = new URL(candidate);
+    const parsed = /^\/?problems\//i.test(candidate)
+      ? new URL(candidate.startsWith("/") ? candidate : `/${candidate}`, "https://neetcode.io")
+      : new URL(candidate);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return "";
+    }
     return parsed.href;
   } catch (_error) {
     return "";
@@ -293,13 +323,14 @@ function safeHref(value) {
 }
 
 async function saveMapping(ref, title, buttonEl) {
+  if (isSyncing) return;
   const cleanTitle = String(title || "").trim();
   if (!cleanTitle) {
     setStatus("Enter a LeetCode title before saving.");
     return;
   }
 
-  buttonEl.disabled = true;
+  if (buttonEl) buttonEl.disabled = true;
   try {
     const response = await sendMessage({
       type: "saveManualMapping",
@@ -309,17 +340,24 @@ async function saveMapping(ref, title, buttonEl) {
     if (!response?.ok) {
       throw new Error(response?.error || "Failed to save mapping.");
     }
-    setStatus("Mapping saved. Running sync...");
-    await runSync();
+    if (response?.result?.syncResult) {
+      renderResult(response.result.syncResult, false);
+      await refreshDiagnostics();
+      setStatus("Mapping saved.");
+    } else {
+      setStatus("Mapping saved. Running sync...");
+      await runSync();
+    }
   } catch (error) {
     setStatus(`Save mapping failed: ${String(error?.message || error)}`);
   } finally {
-    buttonEl.disabled = false;
+    if (buttonEl) buttonEl.disabled = isSyncing;
   }
 }
 
 async function deleteMapping(ref, buttonEl) {
-  buttonEl.disabled = true;
+  if (isSyncing) return;
+  if (buttonEl) buttonEl.disabled = true;
   try {
     const response = await sendMessage({
       type: "deleteManualMapping",
@@ -328,12 +366,18 @@ async function deleteMapping(ref, buttonEl) {
     if (!response?.ok) {
       throw new Error(response?.error || "Failed to delete mapping.");
     }
-    setStatus("Mapping removed. Running sync...");
-    await runSync();
+    if (response?.result?.syncResult) {
+      renderResult(response.result.syncResult, false);
+      await refreshDiagnostics();
+      setStatus("Mapping removed.");
+    } else {
+      setStatus("Mapping removed. Running sync...");
+      await runSync();
+    }
   } catch (error) {
     setStatus(`Remove mapping failed: ${String(error?.message || error)}`);
   } finally {
-    buttonEl.disabled = false;
+    if (buttonEl) buttonEl.disabled = isSyncing;
   }
 }
 

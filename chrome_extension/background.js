@@ -1,109 +1,163 @@
 const SYNC_RESULT_KEY = "lastSyncResult";
+const SYNC_INPUTS_KEY = "lastSyncInputs";
 const MANUAL_MAPPINGS_KEY = "manualRefMappings";
 const SYNC_HEALTH_KEY = "lastSyncHealth";
+const CATALOG_KEY = "leetcodeCatalog";
+// chrome.storage.session keys: kept in memory only, cleared when the browser restarts.
+const TEMP_TABS_KEY = "temporaryTabIds";
+const NEETCODE_TOKEN_KEY = "neetcodeIdToken";
+
 const LEETCODE_PROBLEMSET_URL = "https://leetcode.com/problemset/";
 const NEETCODE_PROFILE_URL = "https://neetcode.io/profile";
-let pendingMappingWrite = Promise.resolve();
+const NEETCODE_API_URL = "https://neetcode.io/api/callableFunctionHttp";
+const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
+const TOKEN_EXPIRY_BUFFER_MS = 60_000;
+const DIRECT_FETCH_TIMEOUT_MS = 15_000;
+const EXISTING_TAB_TIMEOUT_MS = 30_000;
+const NEW_TAB_SCRIPT_TIMEOUT_MS = 120_000;
+const KEEP_ALIVE_MS = 20_000;
+
+const enqueueStateWrite = createQueue();
+const enqueueTabWrite = createQueue();
+let inFlightSync = null;
+// Tab IDs still recorded when the worker starts belong to a sync that was killed midway.
+const orphanedTabCleanup = closeOrphanedTabs().catch(() => {});
+
+const messageHandlers = {
+  runSync: async () => ({ result: await runSync() }),
+  getSyncStatus: async () => ({ isSyncing: inFlightSync !== null }),
+  getLastSyncResult: async () => {
+    const data = await chrome.storage.local.get(SYNC_RESULT_KEY);
+    return { result: data[SYNC_RESULT_KEY] || null };
+  },
+  saveManualMapping: async (message) => ({
+    result: await saveManualMapping(message.ref, message.title)
+  }),
+  deleteManualMapping: async (message) => ({ result: await deleteManualMapping(message.ref) }),
+  getDiagnostics: async () => ({ result: await getDiagnostics() })
+};
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.type === "runSync") {
-    runSync()
-      .then((result) => sendResponse({ ok: true, result }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
-    return true;
-  }
-
-  if (message?.type === "getLastSyncResult") {
-    chrome.storage.local
-      .get(SYNC_RESULT_KEY)
-      .then((data) => sendResponse({ ok: true, result: data[SYNC_RESULT_KEY] || null }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
-    return true;
-  }
-
-  if (message?.type === "saveManualMapping") {
-    saveManualMapping(message?.ref, message?.title)
-      .then((result) => sendResponse({ ok: true, result }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
-    return true;
-  }
-
-  if (message?.type === "deleteManualMapping") {
-    deleteManualMapping(message?.ref)
-      .then(() => sendResponse({ ok: true }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
-    return true;
-  }
-
-  if (message?.type === "getDiagnostics") {
-    getDiagnostics()
-      .then((result) => sendResponse({ ok: true, result }))
-      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
-    return true;
-  }
-
-  return false;
+  const type = message?.type;
+  if (!Object.hasOwn(messageHandlers, type)) return false;
+  messageHandlers[type](message)
+    .then((payload) => sendResponse({ ok: true, ...payload }))
+    .catch((error) => sendResponse({ ok: false, error: errorMessage(error) }));
+  return true;
 });
 
-async function runSync() {
+function errorMessage(error) {
+  return String(error?.message || error);
+}
+
+// Runs async jobs one at a time, so read-modify-write storage updates cannot interleave.
+function createQueue() {
+  let tail = Promise.resolve();
+  return (job) => {
+    const run = tail.then(job);
+    tail = run.catch(() => {});
+    return run;
+  };
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// Concurrent requests (e.g. the popup reopened mid-sync) share the sync already running.
+function runSync() {
+  if (!inFlightSync) {
+    // Extension API calls reset the worker's idle timer, so long syncs are not suspended.
+    const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), KEEP_ALIVE_MS);
+    inFlightSync = performSync().finally(() => {
+      clearInterval(keepAlive);
+      inFlightSync = null;
+    });
+  }
+  return inFlightSync;
+}
+
+async function performSync() {
   const startedAtIso = new Date().toISOString();
   const startedAtMs = Date.now();
+  const healthTiming = () => ({
+    startedAt: startedAtIso,
+    endedAt: new Date().toISOString(),
+    durationMs: Date.now() - startedAtMs
+  });
 
   try {
-    const lc = await collectLeetCodeSolved();
-    const nc = await collectNeetCodeSolved(lc.slugToTitle);
-    const manualMappings = await readManualMappings();
-    const mappingResult = applyManualMappings({
-      unresolvedRefs: nc.unresolvedRefs,
-      manualMappings,
-      leetcodeSlugToTitle: lc.slugToTitle
-    });
-    const mergedNeetCodeTitles = new Set([...nc.titles, ...mappingResult.mappedTitles]);
+    await orphanedTabCleanup;
+    const cachedCatalog = await readCatalog();
 
-    const report = buildReport({
-      leetcodeTitles: lc.titles,
-      neetcodeTitles: mergedNeetCodeTitles,
-      unresolvedNeetcodeRefs: mappingResult.unresolvedRefs
-    });
-    report.mapping = {
-      mappedByManual: mappingResult.mappedRefs.length,
-      unresolvedCount: mappingResult.unresolvedRefs.length,
-      unresolvedDetails: mappingResult.unresolvedDetails,
-      neetcodeRawRefCount: nc.rawRefCount,
-      neetcodeMatchedRefCount: nc.matchedRefCount,
-      manualMappings
+    // Let both sides settle so a failed sync never leaves the other half running.
+    const [lcOutcome, ncOutcome] = await Promise.allSettled([
+      collectLeetCode(cachedCatalog),
+      collectNeetCodeRefs()
+    ]);
+    const failures = [lcOutcome, ncOutcome].filter((outcome) => outcome.status === "rejected");
+    if (failures.length) {
+      throw new Error(failures.map((outcome) => errorMessage(outcome.reason)).join(" | "));
+    }
+
+    const neetcodeRefs = ncOutcome.value;
+    const { solvedRows } = lcOutcome.value;
+    const catalog = await ensureCatalogCoversRefs(lcOutcome.value, neetcodeRefs);
+    const inputs = {
+      syncedAt: new Date().toISOString(),
+      leetcodeTitles: [...new Set(solvedRows.map((row) => row.title))],
+      neetcodeRefs
     };
 
-    const result = {
-      ...report,
-      generatedAt: new Date().toISOString()
-    };
-
-    await chrome.storage.local.set({
-      [SYNC_RESULT_KEY]: result
+    return await enqueueStateWrite(async () => {
+      const result = computeResult(inputs, catalog.slugToTitle, await readManualMappings());
+      await chrome.storage.local.set({
+        [SYNC_RESULT_KEY]: result,
+        [SYNC_INPUTS_KEY]: inputs,
+        [CATALOG_KEY]: catalog
+      });
+      await writeSyncHealth({ status: "success", ...healthTiming(), error: null, result });
+      return result;
     });
-
-    await writeSyncHealth({
-      status: "success",
-      startedAt: startedAtIso,
-      endedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedAtMs,
-      error: null,
-      result
-    });
-
-    return result;
   } catch (error) {
     await writeSyncHealth({
       status: "error",
-      startedAt: startedAtIso,
-      endedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedAtMs,
-      error: String(error?.message || error),
+      ...healthTiming(),
+      error: errorMessage(error),
       result: null
     });
     throw error;
   }
+}
+
+function computeResult(inputs, slugToTitle, manualMappings) {
+  const nc = matchNeetCodeRefs(inputs.neetcodeRefs, slugToTitle);
+  const mappingResult = applyManualMappings({
+    unresolvedRefs: nc.unresolvedRefs,
+    manualMappings,
+    leetcodeSlugToTitle: slugToTitle
+  });
+  const report = buildReport({
+    leetcodeTitles: inputs.leetcodeTitles,
+    neetcodeTitles: new Set([...nc.titles, ...mappingResult.mappedTitles]),
+    unresolvedNeetcodeRefs: mappingResult.unresolvedRefs
+  });
+  return {
+    ...report,
+    mapping: {
+      mappedByManual: mappingResult.mappedRefs.length,
+      unresolvedCount: mappingResult.unresolvedRefs.length,
+      unresolvedDetails: mappingResult.unresolvedDetails,
+      neetcodeRawRefCount: inputs.neetcodeRefs.length,
+      neetcodeMatchedRefCount: nc.matchedRefCount,
+      manualMappings
+    },
+    generatedAt: inputs.syncedAt
+  };
 }
 
 async function writeSyncHealth({ status, startedAt, endedAt, durationMs, error, result }) {
@@ -193,147 +247,329 @@ async function saveManualMapping(ref, title) {
   if (!mappingKey) throw new Error("Invalid ref: could not derive mapping key.");
   if (!cleanTitle) throw new Error("Title is required for manual mapping.");
 
-  await updateManualMappings((mappings) => { mappings[mappingKey] = cleanTitle; });
-  return { key: mappingKey, title: cleanTitle };
+  const syncResult = await updateManualMappings((mappings) => { mappings[mappingKey] = cleanTitle; });
+  return { key: mappingKey, title: cleanTitle, syncResult };
 }
 
 async function deleteManualMapping(ref) {
   const mappingKey = refToMappingKey(ref);
-  if (!mappingKey) return;
+  if (!mappingKey) throw new Error("Invalid ref: could not derive mapping key.");
 
-  await updateManualMappings((mappings) => { delete mappings[mappingKey]; });
+  const syncResult = await updateManualMappings((mappings) => { delete mappings[mappingKey]; });
+  return { key: mappingKey, syncResult };
 }
 
 function updateManualMappings(update) {
-  const write = pendingMappingWrite.then(async () => {
+  return enqueueStateWrite(async () => {
     const mappings = await readManualMappings();
     update(mappings);
     await chrome.storage.local.set({ [MANUAL_MAPPINGS_KEY]: mappings });
+    return recomputeLastResult(mappings);
   });
-  pendingMappingWrite = write.catch(() => {});
-  return write;
 }
 
-async function collectLeetCodeSolved() {
-  const tab = await createHiddenTab(LEETCODE_PROBLEMSET_URL, "leetcode.com");
-  try {
-    const [execResult] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: "MAIN",
-      func: scrapeLeetCodeSolvedInPage
-    });
-    if (!execResult?.result?.ok) {
-      throw new Error(execResult?.result?.error || "Failed to fetch LeetCode solved data.");
-    }
+// Re-applies mappings to the last synced data without any network access.
+// Returns null when there is nothing stored to recompute from.
+async function recomputeLastResult(mappings) {
+  const data = await chrome.storage.local.get([SYNC_INPUTS_KEY, CATALOG_KEY, SYNC_HEALTH_KEY]);
+  const inputs = data[SYNC_INPUTS_KEY];
+  const catalog = data[CATALOG_KEY];
+  if (!inputs || !catalog?.slugToTitle) return null;
 
-    const rows = execResult.result.solvedRows || execResult.result.rows || [];
-    const titles = new Set();
-    const slugToTitle = { ...(execResult.result.slugToTitle || {}) };
-    for (const row of rows) {
-      if (!row?.title || !row?.slug) continue;
-      titles.add(row.title);
-      if (!slugToTitle[row.slug]) slugToTitle[row.slug] = row.title;
+  const result = computeResult(inputs, catalog.slugToTitle, mappings);
+  await chrome.storage.local.set({
+    [SYNC_RESULT_KEY]: result,
+    [SYNC_HEALTH_KEY]: {
+      ...data[SYNC_HEALTH_KEY],
+      uniqueSolved: result.totals.uniqueSolved,
+      unresolvedCount: result.mapping.unresolvedCount,
+      mappedByManual: result.mapping.mappedByManual
     }
-    return { titles, slugToTitle };
+  });
+  return result;
+}
+
+async function readCatalog() {
+  const data = await chrome.storage.local.get(CATALOG_KEY);
+  const catalog = data[CATALOG_KEY];
+  return catalog?.slugToTitle ? catalog : null;
+}
+
+async function collectLeetCode(cachedCatalog) {
+  const ageMs = Date.now() - Number(cachedCatalog?.fetchedAt || 0);
+  const isFresh = Boolean(cachedCatalog) && ageMs >= 0 && ageMs < CATALOG_TTL_MS;
+  const data = await fetchLeetCode({
+    includeSolved: true,
+    includeCatalog: !isFresh,
+    catalogOptional: Boolean(cachedCatalog)
+  });
+
+  const catalog = data.catalog
+    ? { fetchedAt: Date.now(), slugToTitle: data.catalog, missingKeys: [] }
+    : { ...cachedCatalog, slugToTitle: { ...cachedCatalog.slugToTitle } };
+  addSolvedTitles(catalog, data.solvedRows);
+  return { solvedRows: data.solvedRows, catalog, catalogIsCurrent: Boolean(data.catalog) };
+}
+
+function addSolvedTitles(catalog, solvedRows) {
+  for (const row of solvedRows) catalog.slugToTitle[row.slug] = row.title;
+}
+
+// A cached catalog may predate a new problem. Refetch it when an unknown ref appears, but
+// remember refs that a current catalog also lacks so they do not cause a refetch every sync.
+async function ensureCatalogCoversRefs({ solvedRows, catalog, catalogIsCurrent }, neetcodeRefs) {
+  const manualMappings = await readManualMappings();
+  const findMissingKeys = (slugToTitle) =>
+    matchNeetCodeRefs(neetcodeRefs, slugToTitle)
+      .unresolvedRefs.map(refToMappingKey)
+      .filter((key) => !Object.hasOwn(manualMappings, key));
+
+  let current = catalog;
+  let missingKeys = findMissingKeys(current.slugToTitle);
+  if (!catalogIsCurrent) {
+    const known = new Set(catalog.missingKeys || []);
+    if (missingKeys.every((key) => known.has(key))) return catalog;
+    try {
+      const data = await fetchLeetCode({
+        includeSolved: false,
+        includeCatalog: true,
+        catalogOptional: false
+      });
+      current = { fetchedAt: Date.now(), slugToTitle: data.catalog };
+      addSolvedTitles(current, solvedRows);
+      missingKeys = findMissingKeys(current.slugToTitle);
+    } catch (_error) {
+      return catalog; // The cached catalog is still usable; retry on the next sync.
+    }
+  }
+  return { ...current, missingKeys };
+}
+
+// Cheapest source first: the worker itself, then a tab the user has open, then a new tab.
+async function fetchLeetCode(options) {
+  const direct = await scrapeLeetCodeInPage({ ...options, maxAttempts: 2 });
+  if (direct.ok) return direct;
+
+  // A direct "signed out" may only mean cookies were withheld, so a tab has the final say.
+  const inTab = { func: scrapeLeetCodeInPage, args: [{ ...options, maxAttempts: 3 }] };
+  const existing = await runInExistingTab("https://leetcode.com/*", inTab);
+  if (existing?.ok) return existing;
+  if (existing?.signedOut) throw new Error(existing.error);
+
+  const created = await runInNewTab(LEETCODE_PROBLEMSET_URL, "leetcode.com", inTab);
+  if (!created?.ok) throw new Error(created?.error || "Failed to fetch LeetCode solved data.");
+  return created;
+}
+
+// An open NeetCode tab is preferred over the cached token because it always reflects
+// the account that is signed in right now.
+async function collectNeetCodeRefs() {
+  const inTab = { func: scrapeNeetCodeCompletedInPage, args: [] };
+  let data = await runInExistingTab("https://neetcode.io/*", inTab);
+  if (data?.signedOut) {
+    await chrome.storage.session.remove(NEETCODE_TOKEN_KEY);
+    throw new Error(data.error);
+  }
+  if (!data?.ok) {
+    const payload = await fetchNeetCodeWithCachedToken();
+    if (payload !== null) return extractCompletedRefs(payload);
+    data = await runInNewTab(NEETCODE_PROFILE_URL, "neetcode.io", inTab);
+  }
+  if (!data?.ok) throw new Error(data?.error || "Failed to fetch NeetCode completed data.");
+
+  if (data.token?.expirationMs) {
+    await chrome.storage.session.set({ [NEETCODE_TOKEN_KEY]: data.token });
+  }
+  return extractCompletedRefs(data.payload);
+}
+
+async function fetchNeetCodeWithCachedToken() {
+  const data = await chrome.storage.session.get(NEETCODE_TOKEN_KEY);
+  const token = data[NEETCODE_TOKEN_KEY];
+  if (!token?.idToken) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DIRECT_FETCH_TIMEOUT_MS);
+  try {
+    if (!(token.expirationMs > Date.now() + TOKEN_EXPIRY_BUFFER_MS)) throw new Error("Token expired.");
+    const response = await fetch(NEETCODE_API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token.idToken}`
+      },
+      credentials: "include",
+      body: JSON.stringify({ data: { functionId: "getCompletedProblems" } }),
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error(`NeetCode API error: ${response.status}`);
+    const json = await response.json();
+    if (json?.data == null) throw new Error("NeetCode API returned no data.");
+    return json.data;
+  } catch (_error) {
+    await chrome.storage.session.remove(NEETCODE_TOKEN_KEY);
+    return null;
   } finally {
-    await closeTabIfExists(tab.id);
+    clearTimeout(timer);
   }
 }
 
-async function collectNeetCodeSolved(leetcodeSlugToTitle) {
-  const tab = await createHiddenTab(NEETCODE_PROFILE_URL, "neetcode.io");
-  try {
-    const [execResult] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      world: "MAIN",
-      func: scrapeNeetCodeCompletedInPage
-    });
-    if (!execResult?.result?.ok) {
-      throw new Error(execResult?.result?.error || "Failed to fetch NeetCode completed data.");
-    }
+function matchNeetCodeRefs(refs, slugToTitle) {
+  const titles = new Set();
+  const unresolvedRefs = [];
+  for (const ref of refs) {
+    const key = refCandidateKeys(ref).find((candidate) => Object.hasOwn(slugToTitle, candidate));
+    if (key) titles.add(slugToTitle[key]);
+    else unresolvedRefs.push(ref);
+  }
+  return { titles, unresolvedRefs, matchedRefCount: refs.length - unresolvedRefs.length };
+}
 
-    const refs = execResult.result.refs;
-    const titles = new Set();
-    const unresolvedRefs = [];
-    for (const ref of refs) {
-      const key = refCandidateKeys(ref).find((candidate) => Object.hasOwn(leetcodeSlugToTitle, candidate));
-      if (key) titles.add(leetcodeSlugToTitle[key]);
-      else unresolvedRefs.push(ref);
+function extractCompletedRefs(raw) {
+  const metadataKeys = new Set([
+    "status", "success", "ok", "message", "error", "code", "count", "total", "version",
+    "timestamp", "createdat", "updatedat", "lastupdated", "userid", "uid", "email"
+  ]);
+  const refs = new Set();
+  const addRef = (value) => {
+    const trimmed = value.trim();
+    if (trimmed) refs.add(trimmed);
+  };
+  const isFlag = (value) => typeof value === "boolean" || typeof value === "number";
+
+  function walk(value) {
+    if (typeof value === "string") {
+      addRef(value);
+    } else if (Array.isArray(value)) {
+      value.forEach(walk);
+    } else if (value && typeof value === "object") {
+      const entries = Object.entries(value).filter(
+        ([key, item]) =>
+          item != null && (typeof item === "object" || !metadataKeys.has(key.toLowerCase()))
+      );
+      if (entries.every(([, item]) => isFlag(item))) {
+        for (const [key, flag] of entries) if (flag) addRef(key);
+      } else {
+        for (const [, item] of entries) walk(item);
+      }
     }
-    return {
-      titles,
-      unresolvedRefs,
-      rawRefCount: refs.length,
-      matchedRefCount: refs.length - unresolvedRefs.length
-    };
-  } finally {
-    await closeTabIfExists(tab.id);
+  }
+
+  walk(raw && typeof raw === "object" && "data" in raw ? raw.data : raw);
+  return [...refs];
+}
+
+async function runInTab(tabId, { func, args }, timeoutMs) {
+  const [execResult] = await withTimeout(
+    chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", func, args }),
+    timeoutMs,
+    "Timed out waiting for the page to respond."
+  );
+  return execResult?.result;
+}
+
+// Returns null when no open tab could run the script; callers fall back to another source.
+async function runInExistingTab(urlPattern, script) {
+  try {
+    const tabs = await chrome.tabs.query({ url: urlPattern, status: "complete" });
+    const tab = tabs.find((item) => !item.discarded && !item.frozen);
+    return tab ? await runInTab(tab.id, script, EXISTING_TAB_TIMEOUT_MS) : null;
+  } catch (_error) {
+    return null;
   }
 }
 
-async function createHiddenTab(url, expectedHost = null, maxAttempts = 2) {
+async function runInNewTab(url, expectedHost, script) {
+  const tab = await createHiddenTab(url, expectedHost);
+  try {
+    return await runInTab(tab.id, script, NEW_TAB_SCRIPT_TIMEOUT_MS);
+  } finally {
+    await closeTemporaryTab(tab.id);
+  }
+}
+
+async function createHiddenTab(url, expectedHost, maxAttempts = 2) {
   let lastError = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const tab = await chrome.tabs.create({ url, active: false });
+    let tabId = null;
     try {
-      await waitForTabComplete(tab.id);
-      const current = await chrome.tabs.get(tab.id);
+      tabId = (await chrome.tabs.create({ url, active: false })).id;
+      await updateTemporaryTabs((ids) => [...ids, tabId]);
+      await waitForTabComplete(tabId);
+      const current = await chrome.tabs.get(tabId);
       if (isErrorPageUrl(current?.url)) {
         throw new Error(`Opened browser error page: ${current?.url || "unknown"}`);
       }
-
-      if (expectedHost && !tabUrlMatchesHost(current?.url, expectedHost)) {
+      if (!tabUrlMatchesHost(current?.url, expectedHost)) {
         throw new Error(`Unexpected tab URL: ${current?.url || "unknown"}`);
       }
-
       return current;
     } catch (error) {
       lastError = error;
-      await closeTabIfExists(tab.id);
+      await closeTemporaryTab(tabId);
     }
   }
 
-  const suffix = expectedHost
-    ? `Open https://${expectedHost} manually in a normal tab, confirm it loads and you are signed in, then retry.`
-    : "Open the target site manually, confirm it loads, then retry.";
-  throw new Error(`Could not open ${url} in extension tab. ${suffix}`);
+  throw new Error(
+    `Could not open ${url} in extension tab (${errorMessage(lastError)}). ` +
+      `Open https://${expectedHost} manually in a normal tab, confirm it loads and you are signed in, then retry.`
+  );
 }
 
 function waitForTabComplete(tabId, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
-    const started = Date.now();
+    const finish = (settle, value) => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      settle(value);
+    };
+    const check = (tab) => {
+      // A new tab can briefly report its initial about:blank document as complete.
+      if (tab?.status === "complete" && tab.url && !tab.url.startsWith("about:")) finish(resolve);
+    };
+    const onUpdated = (id, _changeInfo, tab) => {
+      if (id === tabId) check(tab);
+    };
+    const onRemoved = (id) => {
+      if (id === tabId) finish(reject, new Error("Tab was closed before it finished loading."));
+    };
+    const timer = setTimeout(
+      () => finish(reject, new Error("Timed out waiting for tab to finish loading.")),
+      timeoutMs
+    );
 
-    const timer = setInterval(async () => {
-      try {
-        const tab = await chrome.tabs.get(tabId);
-        if (tab.status === "complete") {
-          cleanup();
-          resolve();
-          return;
-        }
-
-        if (Date.now() - started > timeoutMs) {
-          cleanup();
-          reject(new Error("Timed out waiting for tab to finish loading."));
-        }
-      } catch (error) {
-        cleanup();
-        reject(error);
-      }
-    }, 250);
-
-    function cleanup() {
-      clearInterval(timer);
-    }
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    // The tab may have finished loading before the listeners were attached.
+    chrome.tabs.get(tabId).then(check, (error) => finish(reject, error));
   });
 }
 
-async function closeTabIfExists(tabId) {
+function updateTemporaryTabs(update) {
+  return enqueueTabWrite(async () => {
+    const data = await chrome.storage.session.get(TEMP_TABS_KEY);
+    await chrome.storage.session.set({ [TEMP_TABS_KEY]: update(data[TEMP_TABS_KEY] || []) });
+  });
+}
+
+async function closeTemporaryTab(tabId) {
   if (!tabId) return;
   try {
     await chrome.tabs.remove(tabId);
   } catch (_error) {
     // Tab may have already been closed; ignore.
+  }
+  await updateTemporaryTabs((ids) => ids.filter((id) => id !== tabId));
+}
+
+async function closeOrphanedTabs() {
+  const data = await chrome.storage.session.get(TEMP_TABS_KEY);
+  for (const tabId of data[TEMP_TABS_KEY] || []) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    // Leave a tab the user has since switched to.
+    if (tab?.active) await updateTemporaryTabs((ids) => ids.filter((id) => id !== tabId));
+    else await closeTemporaryTab(tabId);
   }
 }
 
@@ -412,17 +648,20 @@ function suggestTitlesForRef(ref, titleIndex, maxResults = 8) {
   const hints = refCandidateKeys(ref, true);
   if (!hints.length || !Array.isArray(titleIndex) || !titleIndex.length) return [];
 
+  const preparedHints = hints.map((hint) => {
+    const hintNorm = hint.replace(/-/g, " ");
+    return { hint, hintNorm, hintTokens: hintNorm.split(/\s+/).filter(Boolean) };
+  });
+
   const scored = [];
   for (const item of titleIndex) {
     let score = 0;
-    for (const hint of hints) {
-      const hintNorm = hint.replace(/-/g, " ");
+    for (const { hint, hintNorm, hintTokens } of preparedHints) {
       if (item.slug === hint) score = Math.max(score, 120);
       if (item.slug.includes(hint)) score = Math.max(score, 80);
       if (item.titleNorm === hintNorm) score = Math.max(score, 110);
       if (item.titleNorm.includes(hintNorm)) score = Math.max(score, 70);
 
-      const hintTokens = hintNorm.split(/\s+/).filter(Boolean);
       if (hintTokens.length) {
         let overlap = 0;
         for (const token of hintTokens) {
@@ -451,7 +690,7 @@ function applyManualMappings({ unresolvedRefs, manualMappings, leetcodeSlugToTit
   const mappedRefs = [];
   const unresolved = [];
   const unresolvedDetails = [];
-  const titleIndex = buildTitleIndex(leetcodeSlugToTitle);
+  let titleIndex = null;
 
   for (const ref of unresolvedRefs || []) {
     const key = refToMappingKey(ref);
@@ -462,6 +701,7 @@ function applyManualMappings({ unresolvedRefs, manualMappings, leetcodeSlugToTit
       continue;
     }
 
+    titleIndex ??= buildTitleIndex(leetcodeSlugToTitle);
     unresolved.push(ref);
     unresolvedDetails.push({
       ref,
@@ -524,110 +764,161 @@ function buildReport({ leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs })
   };
 }
 
-async function scrapeLeetCodeSolvedInPage() {
-  try {
-    const query = `
-      query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
-        problemsetQuestionList: questionList(
-          categorySlug: $categorySlug
-          limit: $limit
-          skip: $skip
-          filters: $filters
-        ) {
-          total: totalNum
-          questions: data {
-            title
-            titleSlug
-          }
+// Runs both in the worker and, serialized, inside a leetcode.com page, so it must not
+// reference anything outside its own body.
+async function scrapeLeetCodeInPage({ includeSolved, includeCatalog, catalogOptional, maxAttempts }) {
+  const PAGE_SIZE = 100;
+  const CONCURRENCY = 6;
+  const TIMEOUT_MS = 15_000;
+  const query = `
+    query problemsetQuestionList($categorySlug: String, $limit: Int, $skip: Int, $filters: QuestionListFilterInput) {
+      userStatus {
+        isSignedIn
+      }
+      problemsetQuestionList: questionList(
+        categorySlug: $categorySlug
+        limit: $limit
+        skip: $skip
+        filters: $filters
+      ) {
+        total: totalNum
+        questions: data {
+          title
+          titleSlug
         }
       }
-    `;
+    }
+  `;
 
-    async function fetchQuestionPage({ skip, limit, filters }) {
-      const body = {
-        query,
-        variables: {
-          categorySlug: "",
-          skip,
-          limit,
-          filters
-        }
-      };
-
+  async function postOnce(body) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
       const response = await fetch("https://leetcode.com/graphql/", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
+        headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify(body)
+        body,
+        signal: controller.signal
       });
       if (!response.ok) {
-        throw new Error(`LeetCode GraphQL error: ${response.status}`);
+        const error = new Error(`LeetCode GraphQL error: ${response.status}`);
+        error.permanent = response.status !== 429 && response.status < 500;
+        throw error;
       }
+      return await response.json();
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error("LeetCode GraphQL request timed out.");
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
-      const json = await response.json();
-      if (json?.errors?.length) {
-        throw new Error(`LeetCode GraphQL error: ${json.errors[0]?.message || "Request failed"}`);
+  async function fetchPage(filters, skip) {
+    const body = JSON.stringify({
+      query,
+      variables: { categorySlug: "", skip, limit: PAGE_SIZE, filters }
+    });
+    let json;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        json = await postOnce(body);
+        break;
+      } catch (error) {
+        if (error.permanent || attempt >= maxAttempts) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
       }
-      const block = json?.data?.problemsetQuestionList;
-      if (!Array.isArray(block?.questions) || !Number.isInteger(block.total) || block.total < 0) {
-        throw new Error("LeetCode GraphQL returned an invalid question list.");
-      }
-      return block;
     }
 
-    const solvedRows = [];
-    const slugToTitle = {};
-    const limit = 100;
+    if (json?.errors?.length) {
+      throw new Error(`LeetCode GraphQL error: ${json.errors[0]?.message || "Request failed"}`);
+    }
+    if (filters.status && json?.data?.userStatus?.isSignedIn === false) {
+      const error = new Error("You are signed out of LeetCode. Open leetcode.com, sign in, then retry.");
+      error.signedOut = true;
+      throw error;
+    }
+    const block = json?.data?.problemsetQuestionList;
+    if (!Array.isArray(block?.questions) || !Number.isInteger(block.total) || block.total < 0) {
+      throw new Error("LeetCode GraphQL returned an invalid question list.");
+    }
+    return block;
+  }
 
-    let solvedSkip = 0;
-    let solvedTotal = null;
-    while (true) {
-      const page = await fetchQuestionPage({
-        skip: solvedSkip,
-        limit,
-        filters: { status: "AC" }
-      });
-      if (solvedTotal == null) solvedTotal = page.total;
+  async function fetchAll(filters) {
+    const first = await fetchPage(filters, 0);
+    const questions = [...first.questions];
+    // The server may cap pages below the requested size, so step by what it returned.
+    const step = first.questions.length;
+    let nextSkip = step;
 
-      for (const q of page.questions) {
-        if (!q?.title || !q?.titleSlug) continue;
-        solvedRows.push({ title: q.title, slug: q.titleSlug });
-        if (!slugToTitle[q.titleSlug]) slugToTitle[q.titleSlug] = q.title;
+    async function worker() {
+      while (step > 0 && nextSkip < first.total) {
+        let skip = nextSkip;
+        nextSkip += step;
+        const end = Math.min(nextSkip, first.total);
+        while (skip < end) {
+          const page = await fetchPage(filters, skip);
+          if (!page.questions.length) break;
+          questions.push(...page.questions);
+          skip += page.questions.length;
+        }
       }
-
-      solvedSkip += page.questions.length;
-      if (!page.questions.length || (solvedTotal != null && solvedSkip >= solvedTotal)) break;
     }
 
-    let catalogSkip = 0;
-    let catalogTotal = null;
-    while (true) {
-      const page = await fetchQuestionPage({
-        skip: catalogSkip,
-        limit,
-        filters: {}
-      });
-      if (catalogTotal == null) catalogTotal = page.total;
+    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    return questions.filter((question) => question?.title && question?.titleSlug);
+  }
 
-      for (const q of page.questions) {
-        if (!q?.title || !q?.titleSlug) continue;
-        if (!slugToTitle[q.titleSlug]) slugToTitle[q.titleSlug] = q.title;
+  try {
+    const solved = includeSolved ? await fetchAll({ status: "AC" }) : [];
+    let catalog = null;
+    if (includeCatalog) {
+      try {
+        const questions = await fetchAll({});
+        if (!questions.length) throw new Error("LeetCode returned an empty problem catalog.");
+        catalog = Object.fromEntries(questions.map((q) => [q.titleSlug, q.title]));
+      } catch (error) {
+        if (!catalogOptional) throw error;
       }
-
-      catalogSkip += page.questions.length;
-      if (!page.questions.length || (catalogTotal != null && catalogSkip >= catalogTotal)) break;
     }
-
-    return { ok: true, rows: solvedRows, solvedRows, slugToTitle };
+    return {
+      ok: true,
+      solvedRows: solved.map((q) => ({ title: q.title, slug: q.titleSlug })),
+      catalog
+    };
   } catch (error) {
-    return { ok: false, error: String(error?.message || error) };
+    return { ok: false, signedOut: Boolean(error?.signedOut), error: String(error?.message || error) };
   }
 }
 
+// Serialized into a neetcode.io page, so it must not reference anything outside its own body.
 async function scrapeNeetCodeCompletedInPage() {
+  const TIMEOUT_MS = 15_000;
+  const EXPIRY_BUFFER_MS = 60_000;
+
   try {
+    async function postForJson(url, options, label) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+      try {
+        const response = await fetch(url, { ...options, method: "POST", signal: controller.signal });
+        if (!response.ok) {
+          const text = await response.text().catch(() => "");
+          const error = new Error(`${label} failed: ${response.status} ${text.slice(0, 200)}`);
+          error.status = response.status;
+          throw error;
+        }
+        return await response.json();
+      } catch (error) {
+        if (controller.signal.aborted) throw new Error(`${label} timed out.`);
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     function decodeJwtPayload(token) {
       try {
         const parts = String(token || "").split(".");
@@ -668,18 +959,25 @@ async function scrapeNeetCodeCompletedInPage() {
 
       return new Promise((resolve) => {
         const req = indexedDB.open("firebaseLocalStorageDb");
+        // Opening a missing database would create an empty one and confuse Firebase; abort instead.
+        req.onupgradeneeded = () => req.transaction.abort();
         req.onerror = () => resolve([]);
         req.onsuccess = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains("firebaseLocalStorage")) {
+            db.close();
             resolve([]);
             return;
           }
           const tx = db.transaction("firebaseLocalStorage", "readonly");
           const store = tx.objectStore("firebaseLocalStorage");
           const allReq = store.getAll();
-          allReq.onerror = () => resolve([]);
+          allReq.onerror = () => {
+            db.close();
+            resolve([]);
+          };
           allReq.onsuccess = () => {
+            db.close();
             const now = Date.now();
             const candidates = [];
             for (const row of allReq.result || []) {
@@ -696,7 +994,7 @@ async function scrapeNeetCodeCompletedInPage() {
                   refreshToken,
                   apiKey,
                   expirationMs,
-                  tokenFresh: expirationMs === 0 || expirationMs > now - 60_000,
+                  tokenFresh: expirationMs === 0 || expirationMs > now + EXPIRY_BUFFER_MS,
                   providerCount,
                   isAnonymous,
                   lastLoginAtMs: parseLastLoginMs(value)
@@ -725,130 +1023,81 @@ async function scrapeNeetCodeCompletedInPage() {
     }
 
     async function refreshIdToken(refreshToken, apiKey) {
-      const response = await fetch(
+      const json = await postForJson(
         `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`,
         {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded"
-          },
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({
             grant_type: "refresh_token",
             refresh_token: refreshToken
           }).toString()
-        }
+        },
+        "Firebase token refresh"
       );
-      if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new Error(`Firebase token refresh failed: ${response.status} ${text}`);
-      }
-      const json = await response.json();
       if (!json?.id_token) {
         throw new Error("Firebase token refresh response missing id_token.");
       }
       return json.id_token;
     }
 
-    async function callNeetCodeFunction(functionId, idToken) {
-      const response = await fetch("https://neetcode.io/api/callableFunctionHttp", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${idToken}`
+    async function fetchCompletedProblems(idToken) {
+      const json = await postForJson(
+        "https://neetcode.io/api/callableFunctionHttp",
+        {
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`
+          },
+          credentials: "include",
+          body: JSON.stringify({ data: { functionId: "getCompletedProblems" } })
         },
-        credentials: "include",
-        body: JSON.stringify({ data: { functionId } })
-      });
-
-      if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        throw new Error(`NeetCode callableFunctionHttp failed: ${response.status} ${text}`);
-      }
-      const json = await response.json();
-      return json?.data ?? {};
+        "NeetCode callableFunctionHttp"
+      );
+      return {
+        payload: json?.data ?? {},
+        token: { idToken, expirationMs: parseExpirationMs(idToken) }
+      };
     }
 
-    function extractCompletedRefs(raw) {
-      const refs = new Set();
-      const node = raw && typeof raw === "object" && "data" in raw ? raw.data : raw;
+    async function fetchWithCandidate(candidate) {
+      const canRefresh = Boolean(candidate.refreshToken && candidate.apiKey);
+      const refresh = () => refreshIdToken(candidate.refreshToken, candidate.apiKey);
 
-      function walk(value) {
-        if (typeof value === "string") {
-          const trimmed = value.trim();
-          if (trimmed) refs.add(trimmed);
-          return;
-        }
-
-        if (Array.isArray(value)) {
-          for (const item of value) walk(item);
-          return;
-        }
-
-        if (value && typeof value === "object") {
-          const vals = Object.values(value);
-          const isBooleanMap =
-            vals.length > 0 &&
-            vals.every((item) => typeof item === "boolean" || typeof item === "number");
-          if (isBooleanMap) {
-            for (const [key, flag] of Object.entries(value)) {
-              if (flag && typeof key === "string" && key.trim()) refs.add(key.trim());
-            }
-            return;
-          }
-
-          for (const nested of vals) walk(nested);
-        }
+      if (canRefresh && !candidate.tokenFresh) return fetchCompletedProblems(await refresh());
+      try {
+        return await fetchCompletedProblems(candidate.idToken);
+      } catch (error) {
+        if (error?.status !== 401 || !canRefresh) throw error;
+        return fetchCompletedProblems(await refresh());
       }
-
-      walk(node);
-      return [...refs];
     }
 
     const authCandidates = await readFirebaseAuthCandidates();
     if (!authCandidates.length) {
       return {
         ok: false,
+        signedOut: true,
         error: "Could not read NeetCode Firebase auth token. Open neetcode.io, sign in, then retry."
       };
     }
 
-    let payload = null;
     let lastError = null;
     for (const candidate of authCandidates) {
       try {
-        payload = await callNeetCodeFunction("getCompletedProblems", candidate.idToken);
-        lastError = null;
-        break;
+        return { ok: true, ...(await fetchWithCandidate(candidate)) };
       } catch (error) {
-        const message = String(error?.message || error || "");
-        if (message.includes("401") && candidate.refreshToken && candidate.apiKey) {
-          try {
-            const refreshedIdToken = await refreshIdToken(candidate.refreshToken, candidate.apiKey);
-            payload = await callNeetCodeFunction("getCompletedProblems", refreshedIdToken);
-            lastError = null;
-            break;
-          } catch (refreshError) {
-            lastError = refreshError;
-            continue;
-          }
-        }
         lastError = error;
       }
     }
 
-    if (payload == null) {
-      const msg = String(lastError?.message || lastError || "");
-      if (msg.includes("401")) {
-        return {
-          ok: false,
-          error:
-            "NeetCode auth token was rejected (401). Open neetcode.io, sign out/in, then run sync again."
-        };
-      }
-      throw lastError || new Error("Failed to call NeetCode API.");
+    if (lastError?.status === 401) {
+      return {
+        ok: false,
+        error:
+          "NeetCode auth token was rejected (401). Open neetcode.io, sign out/in, then run sync again."
+      };
     }
-
-    return { ok: true, refs: extractCompletedRefs(payload) };
+    throw lastError;
   } catch (error) {
     return { ok: false, error: String(error?.message || error) };
   }
