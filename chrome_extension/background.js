@@ -277,15 +277,16 @@ async function recomputeLastResult(mappings) {
   if (!inputs || !catalog?.slugToTitle) return null;
 
   const result = computeResult(inputs, catalog.slugToTitle, mappings);
-  await chrome.storage.local.set({
-    [SYNC_RESULT_KEY]: result,
-    [SYNC_HEALTH_KEY]: {
+  const updates = { [SYNC_RESULT_KEY]: result };
+  if (data[SYNC_HEALTH_KEY]) {
+    updates[SYNC_HEALTH_KEY] = {
       ...data[SYNC_HEALTH_KEY],
       uniqueSolved: result.totals.uniqueSolved,
       unresolvedCount: result.mapping.unresolvedCount,
       mappedByManual: result.mapping.mappedByManual
-    }
-  });
+    };
+  }
+  await chrome.storage.local.set(updates);
   return result;
 }
 
@@ -349,12 +350,13 @@ async function ensureCatalogCoversRefs({ solvedRows, catalog, catalogIsCurrent }
 async function fetchLeetCode(options) {
   const direct = await scrapeLeetCodeInPage({ ...options, maxAttempts: 2 });
   if (direct.ok) return direct;
+  if (direct.graphQLError) throw new Error(direct.error);
 
   // A direct "signed out" may only mean cookies were withheld, so a tab has the final say.
   const inTab = { func: scrapeLeetCodeInPage, args: [{ ...options, maxAttempts: 3 }] };
   const existing = await runInExistingTab("https://leetcode.com/*", inTab);
   if (existing?.ok) return existing;
-  if (existing?.signedOut) throw new Error(existing.error);
+  if (existing?.signedOut || existing?.graphQLError) throw new Error(existing.error);
 
   const created = await runInNewTab(LEETCODE_PROBLEMSET_URL, "leetcode.com", inTab);
   if (!created?.ok) throw new Error(created?.error || "Failed to fetch LeetCode solved data.");
@@ -832,7 +834,9 @@ async function scrapeLeetCodeInPage({ includeSolved, includeCatalog, catalogOpti
     }
 
     if (json?.errors?.length) {
-      throw new Error(`LeetCode GraphQL error: ${json.errors[0]?.message || "Request failed"}`);
+      const error = new Error(`LeetCode GraphQL error: ${json.errors[0]?.message || "Request failed"}`);
+      error.graphQLError = true;
+      throw error;
     }
     if (filters.status && json?.data?.userStatus?.isSignedIn === false) {
       const error = new Error("You are signed out of LeetCode. Open leetcode.com, sign in, then retry.");
@@ -889,7 +893,12 @@ async function scrapeLeetCodeInPage({ includeSolved, includeCatalog, catalogOpti
       catalog
     };
   } catch (error) {
-    return { ok: false, signedOut: Boolean(error?.signedOut), error: String(error?.message || error) };
+    return {
+      ok: false,
+      signedOut: Boolean(error?.signedOut),
+      graphQLError: Boolean(error?.graphQLError),
+      error: String(error?.message || error)
+    };
   }
 }
 

@@ -228,10 +228,12 @@ test("keeps both mappings when two saves overlap", async () => {
 });
 
 test("reports a LeetCode GraphQL error instead of accepting a zero-solved result", async () => {
-  const { send, storage, tabs } = fixture({ graphQLError: true });
+  const { send, storage, tabs, count } = fixture({ graphQLError: true });
   const response = await send({ type: "runSync" });
   assert.equal(response.ok, false);
   assert.match(response.error, /LeetCode GraphQL.*Fixture query failed/);
+  assert.equal(count("solved", "worker"), 1);
+  assert.equal(count("solved", "page"), 0);
   assert.equal(storage.lastSyncHealth.status, "error");
   assert.equal(storage.lastSyncResult, undefined);
   assert.equal(tabs.size, 0);
@@ -373,4 +375,13 @@ test("ignores response metadata and null flags when reading completed problems",
   const { result } = await f.send({ type: "runSync" });
   assert.deepEqual(result.sets.both, ["Two Sum"]);
   assert.equal(result.mapping.neetcodeRawRefCount, 1);
+});
+
+test("preserves missing sync health when recomputing mapping edits locally", async () => {
+  const f = fixture({ completed: ["duplicate-value"] });
+  await f.send({ type: "runSync" });
+  delete f.storage.lastSyncHealth;
+  const saved = await f.send({ type: "saveManualMapping", ref: "duplicate-value", title: "Contains Duplicate" });
+  assert.equal(saved.result.syncResult.totals.uniqueSolved, 3);
+  assert.equal(f.storage.lastSyncHealth, undefined);
 });

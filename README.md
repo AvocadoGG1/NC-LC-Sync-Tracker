@@ -74,15 +74,15 @@ If you practice on both LeetCode and NeetCode, the same problem can count twice.
 ## Usage
 
 1. Sign in to both [LeetCode](https://leetcode.com) and [NeetCode](https://neetcode.io).
-2. Click the extension icon, then **Run Sync**. It can take about 30 seconds.
-3. If any problems couldn't be matched, choose their LeetCode titles and save.
+2. Click the extension icon, then **Run Sync**.
+3. If any problems couldn't be matched, choose their LeetCode titles and save — totals update right away without a new sync.
 
-The extension opens background tabs while it syncs and closes them when it's done.
+The extension talks to both sites directly (or reuses an open tab) and caches LeetCode's problem catalog for 24 hours. It only opens a temporary background tab when needed and closes it automatically.
 
 **Something not working?**
 
 - If NeetCode won't sync, sign out of neetcode.io, sign back in and try again.
-- If LeetCode shows zero, check that you're signed in.
+- If sync says you're signed out of LeetCode, sign in on leetcode.com and retry.
 - Click **Copy Debug Report** and include it when you [open an issue](https://github.com/AvocadoGG1/NC-LC-Sync-Tracker/issues).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -92,7 +92,7 @@ The extension opens background tabs while it syncs and closes them when it's don
 | Permission | Why it's needed |
 | --- | --- |
 | `leetcode.com` and `neetcode.io` | To read your solved problems using the accounts you're signed in to |
-| `tabs` and `scripting` | To open the background tabs and read your progress from them |
+| `tabs` and `scripting` | To reuse open tabs or open a temporary background tab when needed to read your progress |
 | `storage` | To save your last sync and manual matches in the browser |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -109,7 +109,7 @@ The extension opens background tabs while it syncs and closes them when it's don
 Run the tests with [Node.js](https://nodejs.org/):
 
 ```sh
-node --test tests/sync.test.cjs
+node --test
 ```
 
 ### Publishing a release
