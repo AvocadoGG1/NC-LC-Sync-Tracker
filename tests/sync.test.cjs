@@ -6,9 +6,9 @@ const { runInNewContext } = require("node:vm");
 
 const extensionDir = process.env.NC_LC_EXTENSION_DIR || resolve(__dirname, "../chrome_extension");
 const workerSource = readFileSync(resolve(extensionDir, "background.js"), "utf8");
-const twoSum = { title: "Two Sum", titleSlug: "two-sum" };
-const validAnagram = { title: "Valid Anagram", titleSlug: "valid-anagram" };
-const containsDuplicate = { title: "Contains Duplicate", titleSlug: "contains-duplicate" };
+const twoSum = { title: "Two Sum", titleSlug: "two-sum", difficulty: "Easy" };
+const validAnagram = { title: "Valid Anagram", titleSlug: "valid-anagram", difficulty: "Medium" };
+const containsDuplicate = { title: "Contains Duplicate", titleSlug: "contains-duplicate", difficulty: "Hard" };
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -21,10 +21,13 @@ function jwt(expirationMs) {
 function fixture({
   completed = [], manualMappings = {}, graphQLError = false, direct = {}, signedIn = true,
   catalog = [twoSum, validAnagram, containsDuplicate], idToken = "eyJfixture", stsExtra = {},
-  hasAuth = true, openTabs = [], session = {}, rejectTokens = [], failuresBeforeSuccess = 0
+  hasAuth = true, authExtra = {}, statusUnknown = false, refreshStatus = 200, openTabs = [], session = {}, lightPageFails = false, sleepingTabs = false, neetcodeHangs = false, leetcodeHangs = false, rejectTokens = [], failuresBeforeSuccess = 0,
+  loginCookie = true, local = {}, alarm = null, badgeFails = false
 } = {}) {
-  const storage = { manualRefMappings: manualMappings };
-  const state = { completed, catalog, signedIn, requests: [], tabsCreated: 0, dbOpen: 0, peak: 0, failuresBeforeSuccess };
+  const storage = { manualRefMappings: manualMappings, ...local };
+  const alarms = { current: alarm, created: 0, fire: null };
+  const badge = { text: null };
+  const state = { loginCookie, completed, catalog, signedIn, requests: [], writes: [], urls: [], tabsCreated: 0, dbOpen: 0, peak: 0, failuresBeforeSuccess };
   const tabs = new Map(openTabs.map((tab) => [tab.id, { status: "complete", active: false, ...tab }]));
   let nextId = 100;
   let listener;
@@ -34,8 +37,8 @@ function fixture({
     async get(keys) {
       return structuredClone(Object.fromEntries([keys].flat().map((key) => [key, values[key]])));
     },
-    async set(next) { Object.assign(values, structuredClone(next)); },
-    async remove(key) { delete values[key]; }
+    async set(next) { state.writes.push(...Object.keys(next)); Object.assign(values, structuredClone(next)); },
+    async remove(keys) { for (const key of [keys].flat()) delete values[key]; }
   });
   const event = () => {
     const handlers = new Set();
@@ -52,7 +55,7 @@ function fixture({
   const indexedDB = {
     open() {
       const request = {};
-      const rows = { result: hasAuth ? [{ value: { stsTokenManager: { accessToken: idToken, ...stsExtra }, apiKey: "key" } }] : [] };
+      const rows = { result: hasAuth ? [{ value: { stsTokenManager: { accessToken: idToken, ...stsExtra }, apiKey: "key", ...authExtra } }] : [] };
       state.dbOpen += 1;
       request.result = {
         close: () => { state.dbOpen -= 1; },
@@ -73,6 +76,7 @@ function fixture({
     const request = { from, url };
     state.requests.push(request);
     if (url === "https://leetcode.com/graphql/") {
+      if (leetcodeHangs) return new Promise(() => {});
       const { filters, skip, limit } = JSON.parse(body).variables;
       const solved = filters.status === "AC";
       request.kind = solved ? "solved" : "catalog";
@@ -85,35 +89,62 @@ function fixture({
       }
       if (from === "worker" && direct.status) return refuse(direct.status);
       if (graphQLError && solved) return reply({ errors: [{ message: "Fixture query failed" }] });
+      const solvedList = state.solved || [twoSum, validAnagram];
       const isSignedIn = state.signedIn && !(from === "worker" && direct.signedOut);
-      const all = solved ? (isSignedIn ? [twoSum, validAnagram] : []) : state.catalog;
+      const all = solved ? (isSignedIn ? solvedList : []) : state.catalog;
       return reply({ data: {
-        userStatus: { isSignedIn },
+        userStatus: statusUnknown ? null : { isSignedIn },
         problemsetQuestionList: { total: all.length, questions: all.slice(skip, skip + limit) }
       } });
     }
     if (url.startsWith("https://securetoken.googleapis.com/")) {
       request.kind = "refresh";
+      if (refreshStatus !== 200) return refuse(refreshStatus);
       return reply({ id_token: jwt(Date.now() + HOUR_MS) });
     }
     assert.equal(url, "https://neetcode.io/api/callableFunctionHttp");
     assert.equal(JSON.parse(body).data.functionId, "getCompletedProblems");
     request.kind = "neetcode";
+    if (neetcodeHangs) return new Promise(() => {});
     if (rejectTokens.includes(headers.Authorization.replace("Bearer ", ""))) return refuse(401);
     return reply({ data: state.completed });
   };
 
-  // Retry delays are shortened; everything longer (request and tab timeouts) keeps its length.
+  // Short waits run 50x faster. Longer ones (request and tab timeouts) keep their length but
+  // do not hold the test process open.
   const globals = () => ({
     URL, URLSearchParams, AbortController, atob, structuredClone, setInterval, clearInterval, clearTimeout,
-    setTimeout: (callback, ms) => setTimeout(callback, ms <= 5000 ? 1 : ms)
+    setTimeout: (callback, ms) =>
+      ms <= 5000 ? setTimeout(callback, ms / 50) : setTimeout(callback, ms).unref()
   });
 
   const chrome = {
     runtime: {
       onMessage: { addListener: (handler) => { listener = handler; } },
       getManifest: () => ({ version: "test" }),
-      getPlatformInfo: (callback) => callback({})
+      getPlatformInfo: (callback) => callback({}),
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} }
+    },
+    cookies: {
+      async get({ url, name }) {
+        assert.equal(url, "https://leetcode.com/");
+        if (state.loginCookie === "error") throw new Error("Cookies unavailable");
+        return name === "LEETCODE_SESSION" && state.loginCookie ? { name, value: "fixture" } : null;
+      }
+    },
+    alarms: {
+      onAlarm: { addListener: (handler) => { alarms.fire = handler; } },
+      async get() { return alarms.current; },
+      async clear() { alarms.current = null; },
+      async create(name, options) { alarms.created += 1; alarms.current = { name, ...options }; }
+    },
+    action: {
+      async setBadgeText({ text }) {
+        if (badgeFails) throw new Error("Badge unavailable");
+        badge.text = text;
+      },
+      async setBadgeBackgroundColor() {}
     },
     storage: { local: area(storage), session: area(session) },
     tabs: {
@@ -121,6 +152,8 @@ function fixture({
       onRemoved,
       async create({ url }) {
         state.tabsCreated += 1;
+        state.urls.push(url);
+        if (lightPageFails && url.endsWith("/robots.txt")) url = "chrome-error://chromewebdata/";
         const tab = { id: ++nextId, url, status: "loading", active: false };
         tabs.set(tab.id, tab);
         setTimeout(() => {
@@ -140,16 +173,17 @@ function fixture({
     },
     scripting: {
       // Like Chrome, serialize the function and run it in a context without the worker's globals.
-      async executeScript({ func, args = [] }) {
+      async executeScript({ target, func, args = [] }) {
+        if (sleepingTabs && openTabs.some((tab) => tab.id === target.tabId)) return new Promise(() => {});
         const page = { ...globals(), indexedDB, fetch: makeFetch("page") };
         const result = await runInNewContext(`(${func})(...${JSON.stringify(args)})`, page);
         return [{ result: structuredClone(result) }];
       }
     }
   };
-  runInNewContext(workerSource, { ...globals(), chrome, fetch: makeFetch("worker") });
+  runInNewContext(workerSource, { ...globals(), chrome, console: { warn() {} }, fetch: makeFetch("worker") });
   return {
-    storage, session, tabs, state, onUpdated, onRemoved,
+    storage, session, tabs, state, alarms, badge, onUpdated, onRemoved,
     count: (kind, from) => state.requests.filter((r) => r.kind === kind && (!from || r.from === from)).length,
     send: (message) => new Promise((resolve) => listener(message, {}, (reply) => resolve(structuredClone(reply))))
   };
@@ -239,23 +273,22 @@ test("reports a LeetCode GraphQL error instead of accepting a zero-solved result
   assert.equal(tabs.size, 0);
 });
 
-test("reuses the cached catalog and token, so a repeat sync opens no tabs", async () => {
+test("a repeat sync reuses the cached catalog and only opens a light NeetCode page", async () => {
   const f = fixture({ completed: ["two-sum"], idToken: jwt(Date.now() + HOUR_MS) });
   const first = await f.send({ type: "runSync" });
   assert.equal(first.ok, true);
   assert.equal(f.count("catalog"), 1);
-  assert.equal(f.state.tabsCreated, 1); // NeetCode only, to read the token.
   assert.equal(f.state.dbOpen, 0);
 
   f.state.requests.length = 0;
   const second = await f.send({ type: "runSync" });
   assert.deepEqual(second.result.totals, first.result.totals);
-  assert.equal(f.state.tabsCreated, 1);
-  assert.deepEqual(f.state.requests.map((r) => `${r.from}:${r.kind}`).sort(), ["worker:neetcode", "worker:solved"]);
+  assert.deepEqual(f.state.urls, Array(2).fill("https://neetcode.io/robots.txt"));
+  assert.deepEqual(f.state.requests.map((r) => `${r.from}:${r.kind}`).sort(), ["page:neetcode", "worker:solved"]);
   assert.equal(f.onUpdated.handlers.size + f.onRemoved.handlers.size, 0);
 });
 
-test("refetches the catalog when stale or when a new unknown ref appears, but only once per ref", async () => {
+test("refetches the catalog when a new unknown ref appears, but only once per ref", async () => {
   const f = fixture({ completed: ["two-sum"] });
   await f.send({ type: "runSync" });
   f.state.catalog = [...f.state.catalog, { title: "Brand New", titleSlug: "brand-new" }];
@@ -266,9 +299,82 @@ test("refetches the catalog when stale or when a new unknown ref appears, but on
   assert.equal(f.count("catalog"), 2);
   await f.send({ type: "runSync" });
   assert.equal(f.count("catalog"), 2);
-  f.storage.leetcodeCatalog.fetchedAt -= 25 * HOUR_MS;
+});
+
+test("replaces an old catalog after the sync instead of making it wait", async () => {
+  const f = fixture({ completed: ["two-sum", "never-on-leetcode"] });
   await f.send({ type: "runSync" });
-  assert.equal(f.count("catalog"), 3);
+  f.storage.leetcodeCatalog.fetchedAt = 1;
+  f.state.catalog = [...f.state.catalog, { title: "Brand New", titleSlug: "brand-new" }];
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal(f.storage.leetcodeCatalog.fetchedAt, 1);
+  await new Promise((done) => setTimeout(done, 100));
+  assert.ok(f.storage.leetcodeCatalog.fetchedAt > 1);
+  assert.equal(f.storage.leetcodeCatalog.slugToTitle["brand-new"], "Brand New");
+  assert.deepEqual(f.storage.leetcodeCatalog.missingKeys, ["never-on-leetcode"]);
+  assert.equal(f.count("catalog"), 2);
+});
+
+test("requests all expected solved pages together, whatever the real count turns out to be", async () => {
+  const f = fixture();
+  const make = (n) => Array.from({ length: n }, (_, i) => ({ title: `P ${i}`, titleSlug: `p-${i}` }));
+  for (const n of [350, 350, 420, 90, 900]) {
+    f.state.solved = make(n);
+    assert.equal((await f.send({ type: "runSync" })).result.totals.leetcodeSolved, n);
+  }
+});
+
+test("saves the catalog only when it changed", async () => {
+  const f = fixture({ completed: ["two-sum", "never-on-leetcode"] });
+  const savesCatalog = async () => {
+    f.state.writes.length = 0;
+    assert.equal((await f.send({ type: "runSync" })).ok, true);
+    return f.state.writes.includes("leetcodeCatalog");
+  };
+  assert.equal(await savesCatalog(), true);
+  assert.equal(await savesCatalog(), false);
+  f.state.solved = [twoSum, { title: "Brand New", titleSlug: "brand-new", difficulty: "Hard" }];
+  assert.equal(await savesCatalog(), true);
+  assert.equal(f.storage.leetcodeCatalog.slugToDifficulty["brand-new"], "Hard");
+  f.state.completed = ["another-unknown"];
+  assert.equal(await savesCatalog(), true);
+  assert.equal(await savesCatalog(), false);
+});
+
+test("a sync after the popup opened needs no further requests or tabs", async () => {
+  const f = fixture({ completed: ["two-sum"] });
+  await f.send({ type: "runSync" });
+  const open = (extra) => Promise.all(["leetcode", "neetcode"].map((site) =>
+    f.send({ type: "checkSignIn", site, ...extra })));
+  await open();
+  const { requests: { length }, tabsCreated } = f.state;
+  await open({ reuse: true });
+  assert.equal((await f.send({ type: "runSync" })).result.totals.both, 1);
+  assert.equal(f.state.requests.length, length);
+  assert.equal(f.state.tabsCreated, tabsCreated);
+  // Reopening the popup reads again, so a problem solved in between is not missed.
+  await open();
+  f.state.completed = ["two-sum", "contains-duplicate"];
+  await open();
+  assert.equal((await f.send({ type: "runSync" })).result.totals.neetcodeCompleted, 2);
+});
+
+test("a sync uses the LeetCode data read when the popup opened, once", async () => {
+  const f = fixture();
+  await f.send({ type: "runSync" });
+  f.state.requests.length = 0;
+  await f.send({ type: "checkSignIn", site: "leetcode" });
+  assert.equal(f.count("solved"), 1);
+  assert.equal((await f.send({ type: "runSync" })).result.totals.leetcodeSolved, 2);
+  assert.equal(f.count("solved"), 1);
+  await f.send({ type: "runSync" });
+  assert.equal(f.count("solved"), 2);
+
+  // A failed early read does not fail the sync.
+  f.state.signedIn = false;
+  await f.send({ type: "checkSignIn", site: "leetcode" });
+  f.state.signedIn = true;
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
 });
 
 test("pages through a large catalog with bounded concurrency", async () => {
@@ -317,7 +423,7 @@ test("reports signed-out sites and keeps the previous result", async () => {
   assert.equal(f.tabs.size, 0);
 
   const nc = await fixture({ hasAuth: false }).send({ type: "runSync" });
-  assert.match(nc.error, /Could not read NeetCode Firebase auth token/);
+  assert.match(nc.error, /signed out of NeetCode/);
 });
 
 test("refreshes an expired NeetCode token before using it", async () => {
@@ -327,15 +433,35 @@ test("refreshes an expired NeetCode token before using it", async () => {
   assert.equal(f.count("neetcode"), 1);
 });
 
-test("recovers when the cached NeetCode token is rejected", async () => {
-  const bad = jwt(Date.now() + 2 * HOUR_MS);
-  const f = fixture({ rejectTokens: [bad], session: {
-    neetcodeIdToken: { idToken: bad, expirationMs: Date.now() + 2 * HOUR_MS }
-  } });
+test("loads the full pages when the light ones fail", async () => {
+  const f = fixture({ lightPageFails: true, direct: { status: 403 } });
   assert.equal((await f.send({ type: "runSync" })).ok, true);
-  assert.equal(f.count("neetcode", "worker"), 1);
-  assert.equal(f.count("neetcode", "page"), 1);
-  assert.equal(f.session.neetcodeIdToken, undefined);
+  assert.deepEqual(f.state.urls.sort(), [
+    "https://leetcode.com/problemset/", "https://leetcode.com/robots.txt",
+    "https://neetcode.io/profile", "https://neetcode.io/robots.txt"
+  ]);
+  assert.equal(f.tabs.size, 0);
+});
+
+test("checks each site's sign-in without syncing", async () => {
+  const check = async (f) => {
+    const replies = await Promise.all(["leetcode", "neetcode"].map((site) => f.send({ type: "checkSignIn", site })));
+    return replies.map((reply) => reply.result.signedOut);
+  };
+  const out = fixture({ signedIn: false, hasAuth: false });
+  assert.deepEqual(await check(out), [true, true]);
+  assert.ok(out.state.urls.every((url) => url.endsWith("/robots.txt")));
+  assert.equal(out.tabs.size, 0);
+  out.state.signedIn = true;
+  assert.deepEqual(await check(out), [false, true]);
+
+  const f = fixture();
+  assert.deepEqual(await check(f), [false, false]);
+  assert.equal(f.storage.lastSyncResult, undefined);
+  f.state.signedIn = false;
+  await f.send({ type: "runSync" });
+  assert.deepEqual(await check(f), [true, false]);
+  assert.deepEqual(await check(fixture({ graphQLError: true })), [null, false]);
 });
 
 test("applies mapping edits locally without any requests", async () => {
@@ -384,4 +510,144 @@ test("preserves missing sync health when recomputing mapping edits locally", asy
   const saved = await f.send({ type: "saveManualMapping", ref: "duplicate-value", title: "Contains Duplicate" });
   assert.equal(saved.result.syncResult.totals.uniqueSolved, 3);
   assert.equal(f.storage.lastSyncHealth, undefined);
+});
+
+test("breaks solved problems down by difficulty, including manual mappings", async () => {
+  const f = fixture({ completed: ["two-sum", "duplicate-value"], manualMappings: { "duplicate-value": "contains-DUPLICATE" } });
+  const { result } = await f.send({ type: "runSync" });
+  assert.deepEqual(result.difficulties, {
+    unique: { easy: 1, medium: 1, hard: 1, unknown: 0 },
+    leetcode: { easy: 1, medium: 1, hard: 0, unknown: 0 },
+    neetcode: { easy: 1, medium: 0, hard: 1, unknown: 0 },
+    both: { easy: 1, medium: 0, hard: 0, unknown: 0 }
+  });
+  assert.equal(result.problemDifficulties["contains-DUPLICATE"], "Hard");
+  assert.equal(result.problemSlugs["contains-DUPLICATE"], "contains-duplicate");
+});
+
+test("refetches a fresh catalog that was cached before difficulties existed", async () => {
+  const f = fixture({ local: { leetcodeCatalog: {
+    fetchedAt: Date.now(), slugToTitle: { "two-sum": "Two Sum" }, missingKeys: []
+  } } });
+  await f.send({ type: "runSync" });
+  assert.equal(f.count("catalog"), 1);
+  assert.equal(f.storage.leetcodeCatalog.slugToDifficulty["contains-duplicate"], "Hard");
+});
+
+test("shows the solved count on the badge and hides it when turned off", async () => {
+  const f = fixture();
+  await f.send({ type: "runSync" });
+  assert.equal(f.badge.text, "2");
+  await f.send({ type: "saveSettings", settings: { showBadge: false } });
+  assert.equal(f.badge.text, "");
+  await f.send({ type: "runSync" });
+  assert.equal(f.badge.text, "");
+});
+
+test("a badge failure does not fail the sync", async () => {
+  const f = fixture({ badgeFails: true });
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal(f.storage.lastSyncHealth.status, "success");
+});
+
+test("schedules, runs and cancels automatic syncs", async () => {
+  const f = fixture();
+  const saved = await f.send({ type: "saveSettings", settings: { autoSyncIntervalMinutes: 360 } });
+  assert.deepEqual(saved.result, { showBadge: true, autoSyncIntervalMinutes: 360 });
+  assert.deepEqual(f.alarms.current, { name: "ncLcAutoSync", periodInMinutes: 360 });
+  f.alarms.fire({ name: "ncLcAutoSync" });
+  assert.equal((await f.send({ type: "getSyncStatus" })).isSyncing, true);
+  await f.send({ type: "runSync" });
+  assert.equal(f.count("solved"), 1);
+  await f.send({ type: "saveSettings", settings: { autoSyncIntervalMinutes: 7 } });
+  assert.equal(f.alarms.current, null);
+});
+
+test("keeps the auto-sync countdown when the worker restarts, and restores a lost alarm", async () => {
+  const local = { syncSettings: { showBadge: true, autoSyncIntervalMinutes: 60 } };
+  const running = fixture({ local, alarm: { name: "ncLcAutoSync", periodInMinutes: 60 } });
+  await running.send({ type: "saveSettings", settings: { showBadge: false } });
+  assert.equal(running.alarms.created, 0);
+  const lost = fixture({ local });
+  await lost.send({ type: "saveSettings", settings: {} });
+  assert.equal(lost.alarms.created, 1);
+});
+
+test("backs up mappings and merges them back, rejecting unusable data", async () => {
+  const f = fixture({ completed: ["duplicate-value"], manualMappings: { "duplicate-value": "Contains Duplicate" } });
+  const backup = (await f.send({ type: "exportManualMappings" })).result;
+  assert.deepEqual(backup.mappings, { "duplicate-value": "Contains Duplicate" });
+
+  const g = fixture({ completed: ["duplicate-value"], manualMappings: { other: "Two Sum" } });
+  await g.send({ type: "runSync" });
+  const restored = await g.send({ type: "importManualMappings", mappings: { ...backup.mappings, bad: {}, empty: " " } });
+  assert.equal(restored.result.importedCount, 1);
+  assert.equal(restored.result.syncResult.totals.uniqueSolved, 3);
+  assert.deepEqual(g.storage.manualRefMappings, { other: "Two Sum", "duplicate-value": "Contains Duplicate" });
+  for (const mappings of [undefined, [], "x", {}, { a: 1 }]) {
+    assert.equal((await g.send({ type: "importManualMappings", mappings })).ok, false);
+  }
+});
+
+for (const [name, options, sites] of [
+  ["both sites are signed out", { signedIn: false, hasAuth: false }, ["leetcode", "neetcode"]],
+  ["LeetCode returns zero without a sign-in status", { signedIn: false, statusUnknown: true }, ["leetcode"]],
+  ["NeetCode only has a guest session", { authExtra: { isAnonymous: true } }, ["neetcode"]],
+  ["NeetCode rejects the login", { rejectTokens: ["eyJfixture"] }, ["neetcode"]],
+  ["the NeetCode login was revoked", {
+    idToken: jwt(Date.now() - HOUR_MS), stsExtra: { refreshToken: "refresh" }, refreshStatus: 400
+  }, ["neetcode"]]
+]) {
+  test(`asks for sign-in instead of saving zeros when ${name}`, async () => {
+    const f = fixture(options);
+    assert.equal((await f.send({ type: "runSync" })).ok, false);
+    assert.deepEqual(f.storage.lastSyncHealth.signedOutSites, sites);
+    assert.equal(f.storage.lastSyncResult, undefined);
+    assert.equal(f.tabs.size, 0);
+  });
+}
+
+test("does not blame sign-in for other failures, and clears the flag after a good sync", async () => {
+  const f = fixture({ graphQLError: true });
+  await f.send({ type: "runSync" });
+  assert.deepEqual(f.storage.lastSyncHealth.signedOutSites, []);
+  const g = fixture({ signedIn: false });
+  await g.send({ type: "runSync" });
+  g.state.signedIn = true;
+  await g.send({ type: "runSync" });
+  assert.deepEqual(g.storage.lastSyncHealth.signedOutSites, []);
+});
+
+test("reports a signed-out site without waiting for the other one to finish", async () => {
+  const f = fixture({ signedIn: false, neetcodeHangs: true });
+  assert.equal((await f.send({ type: "runSync" })).ok, false);
+  assert.deepEqual(f.storage.lastSyncHealth.signedOutSites, ["leetcode"]);
+  assert.deepEqual(Object.keys(f.storage.lastSyncHealth.siteDurationsMs), ["leetcode"]);
+  assert.equal((await f.send({ type: "getSyncStatus" })).isSyncing, false);
+});
+
+test("without a LeetCode login cookie, reports signed out with no requests or tabs", async () => {
+  const f = fixture({ loginCookie: false });
+  assert.equal((await f.send({ type: "checkSignIn", site: "leetcode" })).result.signedOut, true);
+  assert.match((await f.send({ type: "runSync" })).error, /signed out of LeetCode/);
+  assert.deepEqual(f.storage.lastSyncHealth.signedOutSites, ["leetcode"]);
+  assert.equal(f.state.requests.length + f.state.tabsCreated, 0);
+
+  f.state.loginCookie = true;
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal((await fixture({ loginCookie: "error" }).send({ type: "runSync" })).ok, true);
+});
+
+test("does not report a time for a site that had not finished", async () => {
+  const f = fixture({ hasAuth: false, leetcodeHangs: true });
+  await f.send({ type: "runSync" });
+  assert.deepEqual(f.storage.lastSyncHealth.signedOutSites, ["neetcode"]);
+  assert.deepEqual(Object.keys(f.storage.lastSyncHealth.siteDurationsMs), ["neetcode"]);
+});
+
+test("skips an open tab that is asleep", async () => {
+  const f = fixture({ sleepingTabs: true, openTabs: [{ id: 2, url: "https://neetcode.io/practice" }] });
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.deepEqual(f.state.urls, ["https://neetcode.io/robots.txt"]);
+  assert.deepEqual([...f.tabs.keys()], [2]);
 });

@@ -9,6 +9,9 @@ Chrome extension (Manifest V3) for syncing solved problems between LeetCode and 
 - NeetCode completed data from `getCompletedProblems` callable API.
 - Unique counting with dedupe by normalized title.
 - Manual mapping UI for unresolved NeetCode refs.
+- Easy/Medium/Hard breakdown and a searchable list of solved problems that link to LeetCode, or to NeetCode for NeetCode-only problems.
+- CSV and JSON export, plus backup and restore for manual mappings.
+- Solved count on the toolbar icon and optional automatic sync (off by default).
 - Diagnostics tools (`Copy Debug Report`, last sync health, NeetCode ref counts).
 - Stores last sync result in extension local storage.
 
@@ -41,8 +44,8 @@ After reloading the extension:
 
 ## Notes
 
-- Sync talks to both sites directly where it can, then tries tabs you already have open, and only then opens a background tab (closed automatically). The first sync after a browser restart usually needs a NeetCode tab.
+- LeetCode is read directly. NeetCode keeps its login in the page, so sync uses a NeetCode tab you have open or briefly opens a tiny background page and closes it.
+- Opening the popup checks whether you are signed in to both sites, at most every 10 minutes once confirmed.
 - The LeetCode problem catalog is cached for 24 hours and refreshed early when an unknown NeetCode problem appears.
-- A short-lived NeetCode token is kept in memory-only session storage until it expires or the browser closes.
 - If NeetCode token cannot be read, sign out/in on `neetcode.io` and retry.
 - If sync says you are signed out of LeetCode, sign in on `leetcode.com` and retry.

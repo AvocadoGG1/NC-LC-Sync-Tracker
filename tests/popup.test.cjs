@@ -72,8 +72,11 @@ class FakeElement {
   }
 
   async click() {
-    if (this.disabled) return;
-    for (const handler of this.listeners.get("click") || []) {
+    if (!this.disabled) await this.fire("click");
+  }
+
+  async fire(type) {
+    for (const handler of this.listeners.get(type) || []) {
       await handler();
     }
   }
@@ -146,12 +149,17 @@ function makeSyncResult({
   };
 }
 
-function popupFixture(handler) {
+function popupFixture(handler, manifest = { version: "1.2.3" }, diskVersion = manifest.version) {
   const ids = [
     "syncBtn", "copyDebugBtn", "status", "totals", "mappingSection",
     "savedMappingBlock", "savedMappingList", "unresolvedMappingBlock", "mappingList",
     "diagHealth", "diagNeetCodeRefs", "detailsOutput",
-    "uniqueSolved", "leetcodeSolved", "neetcodeSolved", "bothSolved"
+    "uniqueSolved", "leetcodeSolved", "neetcodeSolved", "bothSolved",
+    "difficulty", "problemsSection", "problemSearch", "problemList", "exportCsvBtn", "exportJsonBtn",
+    "showBothBtn", "showLeetcodeBtn", "showNeetcodeBtn", "badgeToggle", "autoSyncSelect",
+    "backupBtn", "restoreBtn", "restoreFile",
+    "timer", "devReload", "devReloadText", "reloadBtn",
+    "version", "signInNotice", "signInText", "signInLeetcode", "signInNeetcode"
   ];
   const elements = Object.fromEntries(ids.map((id) => [id, new FakeElement("div", id)]));
   const body = new FakeElement("body");
@@ -162,9 +170,17 @@ function popupFixture(handler) {
     execCommand: () => true
   };
   const messages = [];
+  const downloads = [];
+  class FakeURL extends URL {
+    static createObjectURL(blob) { downloads.push(blob); return "blob:fixture"; }
+    static revokeObjectURL() {}
+  }
   const chrome = {
     runtime: {
       lastError: null,
+      getManifest: () => manifest,
+      getURL: (path) => `chrome-extension://fixture/${path}`,
+      reload() { messages.push("reload"); },
       sendMessage(payload, callback) {
         messages.push(payload);
         Promise.resolve()
@@ -184,9 +200,11 @@ function popupFixture(handler) {
     }
   };
   const navigator = { clipboard: { writeText: async () => {} } };
-  const context = { document, chrome, navigator, URL, console };
+  const context = { document, chrome, navigator, URL: FakeURL, Blob, setTimeout: () => {}, console,
+    performance: { now: () => 0 }, setInterval: () => 1, clearInterval() {},
+    fetch: async () => ({ json: async () => ({ ...manifest, version: diskVersion }) }) };
   runInNewContext(popupSource, context);
-  return { elements, messages, context };
+  return { elements, messages, downloads };
 }
 
 test("safeHref links http(s) and relative problem refs and renders unsafe or plain refs as spans", async () => {
@@ -339,4 +357,191 @@ test("renders cached results even if getSyncStatus fails during init", async () 
   await flushMicrotasks();
   assert.equal(elements.uniqueSolved.textContent, "7");
   assert.match(elements.diagHealth.textContent, /Last sync: success/);
+});
+
+function featureFixture() {
+  const result = {
+    ...makeSyncResult(),
+    difficulties: { unique: { easy: 1, medium: 1, hard: 1, unknown: 0 } },
+    problemSlugs: { "Two Sum": "two-sum" },
+    problemDifficulties: { "Two Sum": "Easy", 'Say "Hi", Bob': "Hard" },
+    sets: { both: ["Two Sum", "Valid Anagram"], leetcodeOnly: ['Say "Hi", Bob'], neetcodeOnly: [], neetcodeUnresolvedRefs: [] }
+  };
+  return popupFixture((msg) => {
+    if (msg.type === "getLastSyncResult") return { ok: true, result };
+    if (msg.type === "getDiagnostics") return { ok: true, result: { health: null } };
+    if (msg.type === "getSyncStatus") return { ok: true, isSyncing: false };
+    if (msg.type === "getSettings") return { ok: true, result: { showBadge: true, autoSyncIntervalMinutes: 60 } };
+    if (msg.type === "saveSettings") return { ok: true, result: { showBadge: false, autoSyncIntervalMinutes: 60 } };
+    if (msg.type === "importManualMappings") return { ok: true, result: { importedCount: 1, syncResult: result } };
+    throw new Error(`Unexpected message: ${msg.type}`);
+  });
+}
+
+test("shows difficulties and filters the problem list by source and search", async () => {
+  const { elements } = featureFixture();
+  await flushMicrotasks();
+  const titles = () => elements.problemList.children.map((row) => row.children[0]?.textContent ?? row.textContent);
+  assert.equal(elements.difficulty.textContent, "Easy 1 · Medium 1 · Hard 1");
+  assert.equal(elements.showBothBtn.textContent, "Both (2)");
+  assert.deepEqual(titles(), ["Two Sum", "Valid Anagram"]);
+  elements.problemSearch.value = " ANAGRAM ";
+  await elements.problemSearch.fire("input");
+  assert.deepEqual(titles(), ["Valid Anagram"]);
+  await elements.showNeetcodeBtn.click();
+  assert.deepEqual(titles(), ["No matching problems."]);
+  assert.equal(elements.showNeetcodeBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(elements.showBothBtn.getAttribute("aria-pressed"), "false");
+});
+
+test("links problems to LeetCode when their slug is known", async () => {
+  const { elements } = featureFixture();
+  await flushMicrotasks();
+  const [linked, plain] = elements.problemList.children.map((row) => row.children[0]);
+  assert.equal(linked.tagName, "A");
+  assert.equal(linked.href, "https://leetcode.com/problems/two-sum/");
+  assert.equal(linked.target, "_blank");
+  assert.equal(plain.tagName, "SPAN");
+});
+
+test("links each tab's problems to the matching site", async () => {
+  const slugs = {
+    "Contains Duplicate": "contains-duplicate",
+    "Design HashMap": "design-hashmap",
+    "No Page": "allow-one-function-call"
+  };
+  const result = makeSyncResult();
+  result.sets.leetcodeOnly = Object.keys(slugs);
+  result.sets.neetcodeOnly = Object.keys(slugs);
+  result.problemSlugs = slugs;
+  const { elements } = popupFixture((msg) =>
+    msg.type === "getLastSyncResult" ? { ok: true, result } : { ok: true, result: {} });
+  await flushMicrotasks();
+  const links = () => elements.problemList.children.map((row) => row.children[0].href);
+  const leetcode = Object.values(slugs).map((slug) => `https://leetcode.com/problems/${slug}/`);
+
+  await elements.showLeetcodeBtn.click();
+  assert.deepEqual(links(), leetcode);
+  await elements.showNeetcodeBtn.click();
+  assert.deepEqual(links(), [
+    "https://neetcode.io/problems/duplicate-integer/question",
+    "https://neetcode.io/problems/design-hashmap/question",
+    leetcode[2]
+  ]);
+});
+
+test("exports solved problems as CSV and JSON", async () => {
+  const { elements, downloads } = featureFixture();
+  await flushMicrotasks();
+  await elements.exportCsvBtn.click();
+  await elements.exportJsonBtn.click();
+  assert.deepEqual((await downloads[0].text()).split("\r\n"), [
+    '"Title","Difficulty","LeetCode","NeetCode"',
+    '"Say ""Hi"", Bob","Hard","yes","no"',
+    '"Two Sum","Easy","yes","yes"',
+    '"Valid Anagram","","yes","yes"'
+  ]);
+  assert.equal(JSON.parse(await downloads[1].text()).problems.length, 3);
+});
+
+test("loads and saves settings, and restores a mapping backup", async () => {
+  const { elements, messages } = featureFixture();
+  await flushMicrotasks();
+  assert.equal(elements.badgeToggle.checked, true);
+  assert.equal(elements.autoSyncSelect.value, "60");
+  elements.badgeToggle.checked = false;
+  await elements.badgeToggle.fire("change");
+  assert.deepEqual(structuredClone(messages.at(-1)), { type: "saveSettings", settings: { showBadge: false } });
+
+  elements.restoreFile.files = [{ text: async () => "not json" }];
+  await elements.restoreFile.fire("change");
+  assert.match(elements.status.textContent, /not valid JSON/);
+  elements.restoreFile.files = [{ text: async () => '{"mappings":{"a":"Two Sum"}}' }];
+  await elements.restoreFile.fire("change");
+  assert.equal(elements.status.textContent, "Restored 1 mapping.");
+  assert.deepEqual(structuredClone(messages.find((m) => m.type === "importManualMappings").mappings), { a: "Two Sum" });
+});
+
+test("asks for sign-in, hiding zero totals but keeping real ones", async () => {
+  const open = async (totals, signedOutSites) => {
+    const { elements } = popupFixture((msg) => {
+      if (msg.type === "getLastSyncResult") return { ok: true, result: makeSyncResult(totals) };
+      if (msg.type === "getDiagnostics") return { ok: true, result: { health: { status: "error", signedOutSites } } };
+      if (msg.type === "getSyncStatus") return { ok: true, isSyncing: false };
+      if (msg.type === "runSync") return { ok: false, error: "signed out" };
+      throw new Error(`Unexpected message: ${msg.type}`);
+    });
+    await flushMicrotasks();
+    return elements;
+  };
+  const isHidden = (el) => el.classList.contains("hidden");
+
+  const zero = await open({ uniqueSolved: 0, leetcodeSolved: 0, neetcodeCompleted: 0, both: 0 }, ["leetcode", "neetcode"]);
+  assert.equal(isHidden(zero.signInNotice), false);
+  assert.match(zero.signInText.textContent, /not signed in to LeetCode or NeetCode/);
+  assert.equal(isHidden(zero.totals), true);
+  assert.equal(isHidden(zero.problemsSection), true);
+
+  const real = await open({}, ["neetcode"]);
+  assert.equal(isHidden(real.totals), false);
+  assert.match(real.signInText.textContent, /last successful sync/);
+  assert.equal(isHidden(real.signInLeetcode), true);
+  assert.equal(isHidden(real.signInNeetcode), false);
+  await real.syncBtn.click();
+  assert.equal(real.status.textContent, "Sync stopped: sign-in needed.");
+
+  assert.equal(isHidden((await open({}, [])).signInNotice), true);
+});
+
+test("shows the loaded version and marks local copies", () => {
+  const reply = () => ({ ok: true, result: null });
+  assert.equal(popupFixture(reply).elements.version.textContent, "v1.2.3 (local copy)");
+  const store = { version: "1.2.3", update_url: "https://clients2.google.com/service/update2/crx" };
+  assert.equal(popupFixture(reply, store).elements.version.textContent, "v1.2.3");
+});
+
+test("a local copy times syncs and offers a reload when newer files are on disk", async () => {
+  const handler = (msg) => {
+    if (msg.type === "runSync") return { ok: true, result: makeSyncResult() };
+    if (msg.type === "getDiagnostics") {
+      return { ok: true, result: { health: { siteDurationsMs: { leetcode: 4, neetcode: 1250 } } } };
+    }
+    return { ok: true, result: null };
+  };
+  const { elements, messages } = popupFixture(handler, { version: "0.1.4" }, "0.2.0");
+  elements.devReload.classList.add("hidden");
+  await flushMicrotasks(20);
+  assert.equal(elements.devReloadText.textContent, "Still running v0.1.4. Reload to use v0.2.0.");
+  await elements.reloadBtn.click();
+  assert.equal(messages.at(-1), "reload");
+  await elements.syncBtn.click();
+  assert.equal(elements.timer.textContent, "Timer: 0 ms · LeetCode 4 ms · NeetCode 1.25 s");
+
+  const store = popupFixture(handler, { version: "0.1.4", update_url: "https://example.com" }, "0.2.0");
+  await flushMicrotasks(20);
+  assert.equal(store.elements.devReloadText.textContent, "");
+});
+
+test("shows sign-in problems on open, but never over a sync's own answer", async () => {
+  const pending = [];
+  const { elements } = popupFixture((msg) => {
+    if (msg.type === "getDiagnostics") return { ok: true, result: { health: null } };
+    if (msg.type === "checkSignIn") return new Promise((done) => { pending.push(done); });
+    if (msg.type === "runSync") return { ok: true, result: makeSyncResult() };
+    return { ok: true, result: null };
+  });
+  await flushMicrotasks();
+  const reply = { ok: true, result: { signedOut: true } };
+  // LeetCode never answers, which must not delay the NeetCode message.
+  const second = popupFixture((msg) => {
+    if (msg.type !== "checkSignIn") return { ok: true, result: null };
+    return msg.site === "neetcode" ? reply : new Promise(() => {});
+  });
+  await flushMicrotasks(20);
+  assert.match(second.elements.signInText.textContent, /not signed in to NeetCode/);
+
+  await elements.syncBtn.click();
+  pending.forEach((done) => done(reply));
+  await flushMicrotasks(20);
+  assert.equal(elements.signInNotice.classList.contains("hidden"), true);
 });

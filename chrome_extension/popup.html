@@ -8,10 +8,23 @@
   </head>
   <body>
     <main class="app">
-      <h1>NC LC Sync</h1>
+      <h1>NC LC Sync <span id="version" class="version"></span></h1>
       <p class="hint">Sync unique solved problems across LeetCode and NeetCode.</p>
+      <section id="devReload" class="dev-reload hidden">
+        <span id="devReloadText"></span>
+        <button id="reloadBtn" class="secondary-btn" type="button">Reload extension</button>
+      </section>
       <button id="syncBtn" class="primary-btn" type="button">Run Sync</button>
       <p id="status" class="status">Idle</p>
+      <p id="timer" class="timer hidden"></p>
+
+      <section id="signInNotice" class="notice hidden" role="alert">
+        <p id="signInText"></p>
+        <div class="panel-actions">
+          <a id="signInLeetcode" href="https://leetcode.com/accounts/login/" target="_blank" rel="noopener noreferrer">Open LeetCode</a>
+          <a id="signInNeetcode" href="https://neetcode.io/" target="_blank" rel="noopener noreferrer">Open NeetCode</a>
+        </div>
+      </section>
 
       <section id="totals" class="totals hidden">
         <div><span>Unique</span><strong id="uniqueSolved">0</strong></div>
@@ -19,6 +32,22 @@
         <div><span>NC</span><strong id="neetcodeSolved">0</strong></div>
         <div><span>Both</span><strong id="bothSolved">0</strong></div>
       </section>
+      <p id="difficulty" class="difficulty hidden"></p>
+
+      <details id="problemsSection" class="panel hidden">
+        <summary>Solved Problems</summary>
+        <div class="filters">
+          <button id="showBothBtn" class="filter-btn" type="button" aria-pressed="true">Both</button>
+          <button id="showLeetcodeBtn" class="filter-btn" type="button" aria-pressed="false">LC only</button>
+          <button id="showNeetcodeBtn" class="filter-btn" type="button" aria-pressed="false">NC only</button>
+        </div>
+        <input id="problemSearch" class="mapping-input" type="search" placeholder="Search problems" aria-label="Search problems" />
+        <ul id="problemList" class="problem-list" tabindex="0" aria-label="Solved problems"></ul>
+        <div class="panel-actions">
+          <button id="exportCsvBtn" class="secondary-btn" type="button">Export CSV</button>
+          <button id="exportJsonBtn" class="secondary-btn" type="button">Export JSON</button>
+        </div>
+      </details>
 
       <section id="mappingSection" class="mappings hidden">
         <h2>Manual Mappings</h2>
@@ -35,18 +64,42 @@
         </div>
       </section>
 
-      <section class="diagnostics">
-        <h2>Diagnostics</h2>
+      <details class="panel">
+        <summary>Settings</summary>
+        <label class="setting">
+          <span>Show my total on the toolbar icon</span>
+          <input id="badgeToggle" type="checkbox" />
+        </label>
+        <p class="hint">Puts your unique solved total on this extension's icon beside the address bar.</p>
+        <label class="setting">
+          <span>Sync automatically</span>
+          <select id="autoSyncSelect">
+            <option value="0">Off</option>
+            <option value="60">Every hour</option>
+            <option value="360">Every 6 hours</option>
+            <option value="1440">Every day</option>
+          </select>
+        </label>
+        <p class="hint">Automatic syncs may briefly open a background tab.</p>
+        <div class="panel-actions">
+          <button id="backupBtn" class="secondary-btn" type="button">Back Up Mappings</button>
+          <button id="restoreBtn" class="secondary-btn" type="button">Restore Mappings</button>
+          <input id="restoreFile" class="hidden" type="file" accept=".json,application/json" />
+        </div>
+      </details>
+
+      <details class="diagnostics">
+        <summary>Diagnostics</summary>
         <div class="diagnostic-actions">
           <button id="copyDebugBtn" type="button">Copy Debug Report</button>
         </div>
         <div id="diagHealth" class="diag-line">Last sync: unknown</div>
         <div id="diagNeetCodeRefs" class="diag-line">NeetCode refs: unknown</div>
-      </section>
 
-      <details class="details">
-        <summary>Details</summary>
-        <pre id="detailsOutput"></pre>
+        <details class="details">
+          <summary>Details</summary>
+          <pre id="detailsOutput"></pre>
+        </details>
       </details>
 
       <footer class="support">

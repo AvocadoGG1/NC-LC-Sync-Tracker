@@ -8,7 +8,7 @@
 
 A Chrome extension that counts the unique problems you've solved across LeetCode and NeetCode.
 
-[**Install from the Chrome Web Store**](https://chromewebstore.google.com/detail/nc-lc-sync-tracker/pdedoigfpdcedlgikgllcnfdpaghdhjo) · [Usage](#usage) · [Report a bug](https://github.com/AvocadoGG1/NC-LC-Sync-Tracker/issues/new)
+[**Install from the Chrome Web Store**](https://chromewebstore.google.com/detail/nc-lc-sync-tracker/pdedoigfpdcedlgikgllcnfdpaghdhjo) · [Usage](#usage) · [Changelog](CHANGELOG.md) · [Report a bug](https://github.com/AvocadoGG1/NC-LC-Sync-Tracker/issues/new)
 
 <img src="docs/screenshot.png" alt="The extension popup after a sync, with sample totals" width="380">
 
@@ -77,12 +77,18 @@ If you practice on both LeetCode and NeetCode, the same problem can count twice.
 2. Click the extension icon, then **Run Sync**.
 3. If any problems couldn't be matched, choose their LeetCode titles and save — totals update right away without a new sync.
 
-The extension talks to both sites directly (or reuses an open tab) and caches LeetCode's problem catalog for 24 hours. It only opens a temporary background tab when needed and closes it automatically.
+The extension tells you when you open it if you're signed out of either site. It reads LeetCode directly and caches its problem catalog for 24 hours. For NeetCode it uses a tab you have open, or briefly opens a small background tab and closes it automatically.
+
+After a sync you can also:
+
+- See your Easy, Medium and Hard counts, and search the problems solved on both sites or just one.
+- Export your solved problems as CSV or JSON.
+- Under **Settings**, turn the count on the toolbar icon on or off, sync automatically, and back up or restore your manual mappings.
 
 **Something not working?**
 
-- If NeetCode won't sync, sign out of neetcode.io, sign back in and try again.
-- If sync says you're signed out of LeetCode, sign in on leetcode.com and retry.
+- If you're not signed in to a site, the popup says which one and links to it. Sign in, then run sync again.
+- If NeetCode still won't sync, sign out of neetcode.io, sign back in and try again.
 - Click **Copy Debug Report** and include it when you [open an issue](https://github.com/AvocadoGG1/NC-LC-Sync-Tracker/issues).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -93,7 +99,9 @@ The extension talks to both sites directly (or reuses an open tab) and caches Le
 | --- | --- |
 | `leetcode.com` and `neetcode.io` | To read your solved problems using the accounts you're signed in to |
 | `tabs` and `scripting` | To reuse open tabs or open a temporary background tab when needed to read your progress |
-| `storage` | To save your last sync and manual matches in the browser |
+| `storage` | To save your last sync, settings and manual matches in the browser |
+| `alarms` | To run automatic syncs, if you turn them on |
+| `cookies` | To see instantly whether you're signed in to LeetCode. It only checks that the login cookie exists |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -114,8 +122,14 @@ node --test
 
 ### Publishing a release
 
-1. Bump `version` in `chrome_extension/manifest.json`.
-2. Build the zip, upload it and submit it for review:
+1. Bump `version` in `chrome_extension/manifest.json` and describe the changes in `CHANGELOG.md`.
+2. Commit and push to `main`, and wait for CI to pass.
+3. Build the zip and create the GitHub release, which also creates the tag. Replace `X.Y.Z` with the version, and put that version's changelog section in `notes.md` (don't commit it):
+   ```sh
+   python scripts/publish_cws.py build
+   gh release create vX.Y.Z dist/NC-LC-Sync-Tracker-X.Y.Z.zip --target main --title "vX.Y.Z" --notes-file notes.md
+   ```
+4. For the Chrome Web Store, build the zip, upload it and submit it for review:
    ```sh
    python scripts/publish_cws.py upload --submit
    ```

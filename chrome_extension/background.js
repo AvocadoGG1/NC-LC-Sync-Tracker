@@ -3,16 +3,27 @@ const SYNC_INPUTS_KEY = "lastSyncInputs";
 const MANUAL_MAPPINGS_KEY = "manualRefMappings";
 const SYNC_HEALTH_KEY = "lastSyncHealth";
 const CATALOG_KEY = "leetcodeCatalog";
+const SETTINGS_KEY = "syncSettings";
+const AUTO_SYNC_ALARM = "ncLcAutoSync";
+const DEFAULT_SETTINGS = {
+  showBadge: true,
+  autoSyncIntervalMinutes: 0
+};
+const ALLOWED_AUTO_SYNC_INTERVALS = new Set([0, 60, 360, 1440]);
 // chrome.storage.session keys: kept in memory only, cleared when the browser restarts.
 const TEMP_TABS_KEY = "temporaryTabIds";
-const NEETCODE_TOKEN_KEY = "neetcodeIdToken";
 
 const LEETCODE_PROBLEMSET_URL = "https://leetcode.com/problemset/";
 const NEETCODE_PROFILE_URL = "https://neetcode.io/profile";
-const NEETCODE_API_URL = "https://neetcode.io/api/callableFunctionHttp";
+// Tiny same-origin files: they give a tab the site's cookies and storage without loading the app.
+const LEETCODE_LIGHT_URL = "https://leetcode.com/robots.txt";
+const NEETCODE_LIGHT_URL = "https://neetcode.io/robots.txt";
 const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
-const TOKEN_EXPIRY_BUFFER_MS = 60_000;
-const DIRECT_FETCH_TIMEOUT_MS = 15_000;
+const PREFETCH_MAX_AGE_MS = 30_000;
+const LIGHT_TAB_LOAD_TIMEOUT_MS = 8_000;
+const FULL_TAB_LOAD_TIMEOUT_MS = 30_000;
+const TAB_PING_TIMEOUT_MS = 1_000;
+const SIGNED_OUT_GRACE_MS = 2_500;
 const EXISTING_TAB_TIMEOUT_MS = 30_000;
 const NEW_TAB_SCRIPT_TIMEOUT_MS = 120_000;
 const KEEP_ALIVE_MS = 20_000;
@@ -20,11 +31,14 @@ const KEEP_ALIVE_MS = 20_000;
 const enqueueStateWrite = createQueue();
 const enqueueTabWrite = createQueue();
 let inFlightSync = null;
+const prefetches = {}; // By site: { startedAt, promise }
+let catalogRefresh = null;
 // Tab IDs still recorded when the worker starts belong to a sync that was killed midway.
 const orphanedTabCleanup = closeOrphanedTabs().catch(() => {});
 
 const messageHandlers = {
   runSync: async () => ({ result: await runSync() }),
+  checkSignIn: async (message) => ({ result: await checkSignIn(message.site, message.reuse) }),
   getSyncStatus: async () => ({ isSyncing: inFlightSync !== null }),
   getLastSyncResult: async () => {
     const data = await chrome.storage.local.get(SYNC_RESULT_KEY);
@@ -34,6 +48,12 @@ const messageHandlers = {
     result: await saveManualMapping(message.ref, message.title)
   }),
   deleteManualMapping: async (message) => ({ result: await deleteManualMapping(message.ref) }),
+  exportManualMappings: async () => ({ result: await exportManualMappings() }),
+  importManualMappings: async (message) => ({
+    result: await importManualMappings(message.mappings)
+  }),
+  getSettings: async () => ({ result: await readSettings() }),
+  saveSettings: async (message) => ({ result: await saveSettings(message.settings) }),
   getDiagnostics: async () => ({ result: await getDiagnostics() })
 };
 
@@ -45,6 +65,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     .catch((error) => sendResponse({ ok: false, error: errorMessage(error) }));
   return true;
 });
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === AUTO_SYNC_ALARM) runSync().catch(() => {});
+});
+
+// These listeners only wake the worker after an update or browser start, when Chrome may have
+// dropped the badge and alarm. Loading the worker restores both.
+chrome.runtime.onInstalled.addListener(() => {});
+chrome.runtime.onStartup.addListener(() => {});
+enqueueStateWrite(restoreBadgeAndAlarm).catch(() => {});
 
 function errorMessage(error) {
   return String(error?.message || error);
@@ -84,24 +114,30 @@ function runSync() {
 async function performSync() {
   const startedAtIso = new Date().toISOString();
   const startedAtMs = Date.now();
+  const siteDurationsMs = {};
   const healthTiming = () => ({
+    siteDurationsMs,
     startedAt: startedAtIso,
     endedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAtMs
   });
 
   try {
+    // Without a LeetCode login the sync cannot succeed, so stop before any request or tab.
+    await timeSite("leetcode", requireLeetCodeLogin(), siteDurationsMs);
+    delete siteDurationsMs.leetcode; // Signed in, so only the real read below should count.
     await orphanedTabCleanup;
-    const cachedCatalog = await readCatalog();
-
-    // Let both sides settle so a failed sync never leaves the other half running.
-    const [lcOutcome, ncOutcome] = await Promise.allSettled([
-      collectLeetCode(cachedCatalog),
-      collectNeetCodeRefs()
+    const [lcOutcome, ncOutcome] = await settleUnlessSignedOut([
+      timeSite("leetcode", takeSiteData("leetcode"), siteDurationsMs),
+      timeSite("neetcode", takeSiteData("neetcode"), siteDurationsMs)
     ]);
     const failures = [lcOutcome, ncOutcome].filter((outcome) => outcome.status === "rejected");
     if (failures.length) {
-      throw new Error(failures.map((outcome) => errorMessage(outcome.reason)).join(" | "));
+      const error = new Error(failures.map((outcome) => errorMessage(outcome.reason)).join(" | "));
+      error.signedOutSites = [];
+      if (lcOutcome.reason?.signedOut) error.signedOutSites.push("leetcode");
+      if (ncOutcome.reason?.signedOut) error.signedOutSites.push("neetcode");
+      throw error;
     }
 
     const neetcodeRefs = ncOutcome.value;
@@ -113,28 +149,91 @@ async function performSync() {
       neetcodeRefs
     };
 
-    return await enqueueStateWrite(async () => {
-      const result = computeResult(inputs, catalog.slugToTitle, await readManualMappings());
+    const synced = await enqueueStateWrite(async () => {
+      const result = computeResult(
+        inputs,
+        catalog.slugToTitle,
+        await readManualMappings(),
+        catalog.slugToDifficulty || {}
+      );
       await chrome.storage.local.set({
         [SYNC_RESULT_KEY]: result,
         [SYNC_INPUTS_KEY]: inputs,
-        [CATALOG_KEY]: catalog
+        // Saving thousands of problems is the slowest step here, so skip it when nothing changed.
+        ...(lcOutcome.value.catalogIsSaved && catalog === lcOutcome.value.catalog
+          ? {}
+          : { [CATALOG_KEY]: catalog })
       });
       await writeSyncHealth({ status: "success", ...healthTiming(), error: null, result });
+      await updateBadge(result);
       return result;
     });
+    if (!isCatalogFresh(catalog)) void refreshCatalog();
+    return synced;
   } catch (error) {
     await writeSyncHealth({
       status: "error",
       ...healthTiming(),
       error: errorMessage(error),
+      signedOutSites: error?.signedOutSites,
       result: null
     });
     throw error;
   }
 }
 
-function computeResult(inputs, slugToTitle, manualMappings) {
+function normalizeDifficulty(value) {
+  const clean = String(value || "").trim().toLowerCase();
+  if (clean === "easy") return "Easy";
+  if (clean === "medium") return "Medium";
+  if (clean === "hard") return "Hard";
+  return "";
+}
+
+function buildTitleToDifficulty(slugToTitle, slugToDifficulty) {
+  const out = new Map();
+  if (!slugToTitle || !slugToDifficulty) return out;
+  for (const [slug, title] of Object.entries(slugToTitle)) {
+    const difficulty = normalizeDifficulty(slugToDifficulty[slug]);
+    if (!difficulty) continue;
+    const key = normalizeTitle(title);
+    if (key && !out.has(key)) out.set(key, difficulty);
+  }
+  return out;
+}
+
+function buildTitleToSlug(slugToTitle) {
+  const out = new Map();
+  for (const [slug, title] of Object.entries(slugToTitle || {})) {
+    const key = normalizeTitle(title);
+    if (key && !out.has(key)) out.set(key, slug);
+  }
+  return out;
+}
+
+function timeSite(site, promise, durations) {
+  const startedAtMs = Date.now();
+  return promise.finally(() => { durations[site] = Date.now() - startedAtMs; });
+}
+
+// Waits for every site, except that once one is signed out the sync cannot succeed, so the
+// others only get a moment to report their own sign-in state. Unfinished ones are "pending".
+async function settleUnlessSignedOut(promises) {
+  const outcomes = promises.map(() => ({ status: "pending" }));
+  const settled = promises.map(async (promise, i) => {
+    [outcomes[i]] = await Promise.allSettled([promise]);
+  });
+  const signedOut = new Promise((resolve) => {
+    for (const promise of promises) promise.catch((error) => { if (error?.signedOut) resolve(); });
+  });
+  await Promise.race([
+    Promise.all(settled),
+    signedOut.then(() => new Promise((resolve) => setTimeout(resolve, SIGNED_OUT_GRACE_MS)))
+  ]);
+  return [...outcomes];
+}
+
+function computeResult(inputs, slugToTitle, manualMappings, slugToDifficulty = {}) {
   const nc = matchNeetCodeRefs(inputs.neetcodeRefs, slugToTitle);
   const mappingResult = applyManualMappings({
     unresolvedRefs: nc.unresolvedRefs,
@@ -144,7 +243,9 @@ function computeResult(inputs, slugToTitle, manualMappings) {
   const report = buildReport({
     leetcodeTitles: inputs.leetcodeTitles,
     neetcodeTitles: new Set([...nc.titles, ...mappingResult.mappedTitles]),
-    unresolvedNeetcodeRefs: mappingResult.unresolvedRefs
+    unresolvedNeetcodeRefs: mappingResult.unresolvedRefs,
+    titleToDifficulty: buildTitleToDifficulty(slugToTitle, slugToDifficulty),
+    titleToSlug: buildTitleToSlug(slugToTitle)
   });
   return {
     ...report,
@@ -160,7 +261,29 @@ function computeResult(inputs, slugToTitle, manualMappings) {
   };
 }
 
-async function writeSyncHealth({ status, startedAt, endedAt, durationMs, error, result }) {
+// Lets the popup report a signed-out site before the user starts a sync, and gives that sync a head
+// start. `signedOut` is null when unknown: a sync is already finding out, or the site could not be
+// reached. `reuse` accepts data the same popup already asked for.
+async function checkSignIn(site, reuse) {
+  if (inFlightSync) return { signedOut: null };
+  try {
+    if (site === "leetcode" && !(await hasLeetCodeLogin())) return { signedOut: true };
+    if (!reuse || !isPrefetchRecent(prefetches[site])) {
+      prefetches[site] = {
+        startedAt: Date.now(),
+        promise: orphanedTabCleanup.then(siteReaders[site])
+      };
+    }
+    await prefetches[site].promise;
+    return { signedOut: false };
+  } catch (error) {
+    return { signedOut: error?.signedOut ? true : null };
+  }
+}
+
+async function writeSyncHealth({
+  status, startedAt, endedAt, durationMs, siteDurationsMs, error, signedOutSites = [], result
+}) {
   const data = await chrome.storage.local.get(SYNC_HEALTH_KEY);
   const previous = data?.[SYNC_HEALTH_KEY] || {};
 
@@ -169,7 +292,9 @@ async function writeSyncHealth({ status, startedAt, endedAt, durationMs, error, 
     lastStartedAt: startedAt || null,
     lastRunAt: endedAt || null,
     lastDurationMs: Number(durationMs || 0),
+    siteDurationsMs,
     lastError: error || null,
+    signedOutSites,
     lastSuccessAt: status === "success" ? endedAt || null : previous?.lastSuccessAt || null,
     uniqueSolved:
       status === "success"
@@ -259,6 +384,89 @@ async function deleteManualMapping(ref) {
   return { key: mappingKey, syncResult };
 }
 
+async function exportManualMappings() {
+  const mappings = await readManualMappings();
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    mappings: { ...mappings }
+  };
+}
+
+async function importManualMappings(rawMappings) {
+  if (!rawMappings || typeof rawMappings !== "object" || Array.isArray(rawMappings)) {
+    throw new Error("Invalid mappings payload: expected an object of ref-to-title pairs.");
+  }
+
+  const normalized = Object.create(null);
+  for (const [ref, title] of Object.entries(rawMappings)) {
+    const key = refToMappingKey(ref);
+    const cleanTitle = typeof title === "string" ? title.trim() : "";
+    if (!key || !cleanTitle) continue;
+    normalized[key] = cleanTitle;
+  }
+  const importedCount = Object.keys(normalized).length;
+  if (!importedCount) {
+    throw new Error("No valid manual mappings found to import.");
+  }
+
+  const syncResult = await updateManualMappings((mappings) => Object.assign(mappings, normalized));
+  return { importedCount, syncResult };
+}
+
+function normalizeSettings(raw) {
+  const interval = Number(raw?.autoSyncIntervalMinutes ?? DEFAULT_SETTINGS.autoSyncIntervalMinutes);
+  return {
+    showBadge: raw?.showBadge === undefined ? DEFAULT_SETTINGS.showBadge : Boolean(raw.showBadge),
+    autoSyncIntervalMinutes: ALLOWED_AUTO_SYNC_INTERVALS.has(interval) ? interval : 0
+  };
+}
+
+async function readSettings() {
+  const data = await chrome.storage.local.get(SETTINGS_KEY);
+  return normalizeSettings(data?.[SETTINGS_KEY]);
+}
+
+function saveSettings(partial) {
+  return enqueueStateWrite(async () => {
+    const next = normalizeSettings({ ...(await readSettings()), ...partial });
+    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    await restoreBadgeAndAlarm();
+    return next;
+  });
+}
+
+async function syncAutoSyncAlarm(settings) {
+  const period = settings.autoSyncIntervalMinutes;
+  const existing = await chrome.alarms.get(AUTO_SYNC_ALARM);
+  // This runs on every worker start, and recreating the alarm would restart its countdown.
+  if ((existing?.periodInMinutes || 0) === period) return;
+  await chrome.alarms.clear(AUTO_SYNC_ALARM);
+  if (period > 0) await chrome.alarms.create(AUTO_SYNC_ALARM, { periodInMinutes: period });
+}
+
+// The badge is cosmetic, so a failure here must not fail the sync that triggered it.
+async function updateBadge(result, settings) {
+  try {
+    const { showBadge } = settings || (await readSettings());
+    const count = result?.totals?.uniqueSolved;
+    const text = showBadge && count ? String(count) : "";
+    await chrome.action.setBadgeText({ text });
+    await chrome.action.setBadgeBackgroundColor({ color: "#34d399" });
+  } catch (error) {
+    console.warn("Could not update the badge:", error);
+  }
+}
+
+async function restoreBadgeAndAlarm() {
+  const [settings, data] = await Promise.all([
+    readSettings(),
+    chrome.storage.local.get(SYNC_RESULT_KEY)
+  ]);
+  await syncAutoSyncAlarm(settings);
+  await updateBadge(data?.[SYNC_RESULT_KEY] || null, settings);
+}
+
 function updateManualMappings(update) {
   return enqueueStateWrite(async () => {
     const mappings = await readManualMappings();
@@ -276,7 +484,12 @@ async function recomputeLastResult(mappings) {
   const catalog = data[CATALOG_KEY];
   if (!inputs || !catalog?.slugToTitle) return null;
 
-  const result = computeResult(inputs, catalog.slugToTitle, mappings);
+  const result = computeResult(
+    inputs,
+    catalog.slugToTitle,
+    mappings,
+    catalog.slugToDifficulty || {}
+  );
   const updates = { [SYNC_RESULT_KEY]: result };
   if (data[SYNC_HEALTH_KEY]) {
     updates[SYNC_HEALTH_KEY] = {
@@ -287,6 +500,7 @@ async function recomputeLastResult(mappings) {
     };
   }
   await chrome.storage.local.set(updates);
+  await updateBadge(result);
   return result;
 }
 
@@ -296,24 +510,104 @@ async function readCatalog() {
   return catalog?.slugToTitle ? catalog : null;
 }
 
-async function collectLeetCode(cachedCatalog) {
-  const ageMs = Date.now() - Number(cachedCatalog?.fetchedAt || 0);
-  const isFresh = Boolean(cachedCatalog) && ageMs >= 0 && ageMs < CATALOG_TTL_MS;
+function isCatalogFresh(catalog) {
+  const ageMs = Date.now() - Number(catalog.fetchedAt || 0);
+  return ageMs >= 0 && ageMs < CATALOG_TTL_MS;
+}
+
+// Downloading the catalog takes dozens of requests, so an old one is replaced after the sync
+// instead of making the sync wait. Best effort: the next sync tries again.
+function refreshCatalog() {
+  catalogRefresh ||= (async () => {
+    const data = await scrapeLeetCodeInPage({ includeCatalog: true, maxAttempts: 2 });
+    if (!data.ok) return;
+    await enqueueStateWrite(async () => {
+      const current = await readCatalog();
+      await chrome.storage.local.set({
+        [CATALOG_KEY]: {
+          fetchedAt: Date.now(),
+          slugToTitle: { ...current?.slugToTitle, ...data.catalog },
+          slugToDifficulty: { ...current?.slugToDifficulty, ...data.catalogDifficulties },
+          missingKeys: current?.missingKeys || []
+        }
+      });
+    });
+  })().catch(() => {}).finally(() => { catalogRefresh = null; });
+  return catalogRefresh;
+}
+
+const siteReaders = { leetcode: () => collectLeetCode(), neetcode: () => collectNeetCodeRefs() };
+
+function isPrefetchRecent(prefetch) {
+  return Boolean(prefetch) && Date.now() - prefetch.startedAt < PREFETCH_MAX_AGE_MS;
+}
+
+// Uses what was read when the popup opened, if any. That is good for one sync and only briefly,
+// so results are never stale.
+async function takeSiteData(site) {
+  const prefetch = prefetches[site];
+  delete prefetches[site];
+  if (isPrefetchRecent(prefetch)) {
+    try {
+      return await prefetch.promise;
+    } catch (_error) {
+      // Try again below.
+    }
+  }
+  return siteReaders[site]();
+}
+
+async function collectLeetCode() {
+  const [cachedCatalog, stored] = await Promise.all([
+    readCatalog(),
+    chrome.storage.local.get(SYNC_INPUTS_KEY)
+  ]);
+  const hasDifficultyMap = Boolean(cachedCatalog?.slugToDifficulty);
   const data = await fetchLeetCode({
     includeSolved: true,
-    includeCatalog: !isFresh,
+    expectedSolved: stored[SYNC_INPUTS_KEY]?.leetcodeTitles?.length || 0,
+    includeCatalog: !hasDifficultyMap,
     catalogOptional: Boolean(cachedCatalog)
   });
 
   const catalog = data.catalog
-    ? { fetchedAt: Date.now(), slugToTitle: data.catalog, missingKeys: [] }
-    : { ...cachedCatalog, slugToTitle: { ...cachedCatalog.slugToTitle } };
-  addSolvedTitles(catalog, data.solvedRows);
-  return { solvedRows: data.solvedRows, catalog, catalogIsCurrent: Boolean(data.catalog) };
+    ? {
+        fetchedAt: Date.now(),
+        slugToTitle: data.catalog,
+        slugToDifficulty: data.catalogDifficulties || {},
+        missingKeys: []
+      }
+    : {
+        ...cachedCatalog,
+        // A catalog saved before difficulties existed stays stale until a refetch succeeds.
+        fetchedAt: hasDifficultyMap ? cachedCatalog.fetchedAt : 0,
+        slugToTitle: { ...cachedCatalog.slugToTitle },
+        slugToDifficulty: { ...(cachedCatalog.slugToDifficulty || {}) }
+      };
+  const changed = addSolvedTitles(catalog, data.solvedRows);
+  return {
+    solvedRows: data.solvedRows,
+    catalog,
+    catalogIsCurrent: Boolean(data.catalog),
+    catalogIsSaved: hasDifficultyMap && !changed
+  };
 }
 
+// Returns whether anything in the catalog changed.
 function addSolvedTitles(catalog, solvedRows) {
-  for (const row of solvedRows) catalog.slugToTitle[row.slug] = row.title;
+  let changed = false;
+  const put = (map, slug, value) => {
+    if (map[slug] === value) return;
+    map[slug] = value;
+    changed = true;
+  };
+  catalog.slugToDifficulty ||= {};
+  for (const row of solvedRows) {
+    put(catalog.slugToTitle, row.slug, row.title);
+    const difficulty = normalizeDifficulty(row.difficulty);
+    if (difficulty) put(catalog.slugToDifficulty, row.slug, difficulty);
+  }
+  return changed;
 }
 
 // A cached catalog may predate a new problem. Refetch it when an unknown ref appears, but
@@ -336,7 +630,11 @@ async function ensureCatalogCoversRefs({ solvedRows, catalog, catalogIsCurrent }
         includeCatalog: true,
         catalogOptional: false
       });
-      current = { fetchedAt: Date.now(), slugToTitle: data.catalog };
+      current = {
+        fetchedAt: Date.now(),
+        slugToTitle: data.catalog,
+        slugToDifficulty: data.catalogDifficulties || {}
+      };
       addSolvedTitles(current, solvedRows);
       missingKeys = findMissingKeys(current.slugToTitle);
     } catch (_error) {
@@ -346,74 +644,64 @@ async function ensureCatalogCoversRefs({ solvedRows, catalog, catalogIsCurrent }
   return { ...current, missingKeys };
 }
 
+function scrapeError(data, fallbackMessage) {
+  const error = new Error(data?.error || fallbackMessage);
+  error.signedOut = Boolean(data?.signedOut);
+  return error;
+}
+
+// Reads LeetCode's login cookie from the browser, which takes under a millisecond. No cookie means
+// signed out; having one is not proof of a valid login, so the requests still check that.
+async function hasLeetCodeLogin() {
+  try {
+    return Boolean(await chrome.cookies.get({ url: "https://leetcode.com/", name: "LEETCODE_SESSION" }));
+  } catch (_error) {
+    return true; // Unknown: let the requests find out.
+  }
+}
+
+async function requireLeetCodeLogin() {
+  if (await hasLeetCodeLogin()) return;
+  const error = new Error("You are signed out of LeetCode. Open leetcode.com, sign in, then retry.");
+  error.signedOutSites = ["leetcode"];
+  throw error;
+}
+
 // Cheapest source first: the worker itself, then a tab the user has open, then a new tab.
+// The worker's "signed out" is confirmed in a tab because the browser may withhold cookies from it.
 async function fetchLeetCode(options) {
   const direct = await scrapeLeetCodeInPage({ ...options, maxAttempts: 2 });
   if (direct.ok) return direct;
   if (direct.graphQLError) throw new Error(direct.error);
 
-  // A direct "signed out" may only mean cookies were withheld, so a tab has the final say.
   const inTab = { func: scrapeLeetCodeInPage, args: [{ ...options, maxAttempts: 3 }] };
   const existing = await runInExistingTab("https://leetcode.com/*", inTab);
   if (existing?.ok) return existing;
-  if (existing?.signedOut || existing?.graphQLError) throw new Error(existing.error);
+  if (existing?.signedOut || existing?.graphQLError) throw scrapeError(existing);
 
-  const created = await runInNewTab(LEETCODE_PROBLEMSET_URL, "leetcode.com", inTab);
-  if (!created?.ok) throw new Error(created?.error || "Failed to fetch LeetCode solved data.");
+  const created = await runInTemporaryTab(
+    [LEETCODE_LIGHT_URL, LEETCODE_PROBLEMSET_URL], "leetcode.com", inTab
+  );
+  if (!created?.ok) throw scrapeError(created, "Failed to fetch LeetCode solved data.");
   return created;
 }
 
-// An open NeetCode tab is preferred over the cached token because it always reflects
-// the account that is signed in right now.
 async function collectNeetCodeRefs() {
-  const inTab = { func: scrapeNeetCodeCompletedInPage, args: [] };
-  let data = await runInExistingTab("https://neetcode.io/*", inTab);
-  if (data?.signedOut) {
-    await chrome.storage.session.remove(NEETCODE_TOKEN_KEY);
-    throw new Error(data.error);
-  }
-  if (!data?.ok) {
-    const payload = await fetchNeetCodeWithCachedToken();
-    if (payload !== null) return extractCompletedRefs(payload);
-    data = await runInNewTab(NEETCODE_PROFILE_URL, "neetcode.io", inTab);
-  }
-  if (!data?.ok) throw new Error(data?.error || "Failed to fetch NeetCode completed data.");
-
-  if (data.token?.expirationMs) {
-    await chrome.storage.session.set({ [NEETCODE_TOKEN_KEY]: data.token });
-  }
-  return extractCompletedRefs(data.payload);
+  return extractCompletedRefs((await fetchNeetCode()).payload);
 }
 
-async function fetchNeetCodeWithCachedToken() {
-  const data = await chrome.storage.session.get(NEETCODE_TOKEN_KEY);
-  const token = data[NEETCODE_TOKEN_KEY];
-  if (!token?.idToken) return null;
+// NeetCode keeps its login in page storage, so it can only be read from a tab.
+async function fetchNeetCode() {
+  const inTab = { func: scrapeNeetCodeCompletedInPage, args: [] };
+  const existing = await runInExistingTab("https://neetcode.io/*", inTab);
+  if (existing?.ok) return existing;
+  if (existing?.signedOut) throw scrapeError(existing);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DIRECT_FETCH_TIMEOUT_MS);
-  try {
-    if (!(token.expirationMs > Date.now() + TOKEN_EXPIRY_BUFFER_MS)) throw new Error("Token expired.");
-    const response = await fetch(NEETCODE_API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token.idToken}`
-      },
-      credentials: "include",
-      body: JSON.stringify({ data: { functionId: "getCompletedProblems" } }),
-      signal: controller.signal
-    });
-    if (!response.ok) throw new Error(`NeetCode API error: ${response.status}`);
-    const json = await response.json();
-    if (json?.data == null) throw new Error("NeetCode API returned no data.");
-    return json.data;
-  } catch (_error) {
-    await chrome.storage.session.remove(NEETCODE_TOKEN_KEY);
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  const created = await runInTemporaryTab(
+    [NEETCODE_LIGHT_URL, NEETCODE_PROFILE_URL], "neetcode.io", inTab
+  );
+  if (!created?.ok) throw scrapeError(created, "Failed to fetch NeetCode completed data.");
+  return created;
 }
 
 function matchNeetCodeRefs(refs, slugToTitle) {
@@ -475,14 +763,28 @@ async function runInExistingTab(urlPattern, script) {
   try {
     const tabs = await chrome.tabs.query({ url: urlPattern, status: "complete" });
     const tab = tabs.find((item) => !item.discarded && !item.frozen);
-    return tab ? await runInTab(tab.id, script, EXISTING_TAB_TIMEOUT_MS) : null;
+    if (!tab) return null;
+    // A sleeping tab never answers; find that out quickly instead of waiting for the real script.
+    await runInTab(tab.id, { func: () => true, args: [] }, TAB_PING_TIMEOUT_MS);
+    return await runInTab(tab.id, script, EXISTING_TAB_TIMEOUT_MS);
   } catch (_error) {
     return null;
   }
 }
 
-async function runInNewTab(url, expectedHost, script) {
-  const tab = await createHiddenTab(url, expectedHost);
+// Tries the light page first and loads the full site only if that gives no clear answer.
+async function runInTemporaryTab([lightUrl, fullUrl], expectedHost, script) {
+  try {
+    const data = await runInNewTab(lightUrl, expectedHost, script, 1, LIGHT_TAB_LOAD_TIMEOUT_MS);
+    if (data?.ok || data?.signedOut || data?.graphQLError) return data;
+  } catch (_error) {
+    // Fall through to the full page.
+  }
+  return runInNewTab(fullUrl, expectedHost, script, 2, FULL_TAB_LOAD_TIMEOUT_MS);
+}
+
+async function runInNewTab(url, expectedHost, script, maxAttempts, loadTimeoutMs) {
+  const tab = await createHiddenTab(url, expectedHost, maxAttempts, loadTimeoutMs);
   try {
     return await runInTab(tab.id, script, NEW_TAB_SCRIPT_TIMEOUT_MS);
   } finally {
@@ -490,14 +792,14 @@ async function runInNewTab(url, expectedHost, script) {
   }
 }
 
-async function createHiddenTab(url, expectedHost, maxAttempts = 2) {
+async function createHiddenTab(url, expectedHost, maxAttempts, loadTimeoutMs) {
   let lastError = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let tabId = null;
     try {
       tabId = (await chrome.tabs.create({ url, active: false })).id;
       await updateTemporaryTabs((ids) => [...ids, tabId]);
-      await waitForTabComplete(tabId);
+      await waitForTabComplete(tabId, loadTimeoutMs);
       const current = await chrome.tabs.get(tabId);
       if (isErrorPageUrl(current?.url)) {
         throw new Error(`Opened browser error page: ${current?.url || "unknown"}`);
@@ -518,7 +820,7 @@ async function createHiddenTab(url, expectedHost, maxAttempts = 2) {
   );
 }
 
-function waitForTabComplete(tabId, timeoutMs = 30000) {
+function waitForTabComplete(tabId, timeoutMs) {
   return new Promise((resolve, reject) => {
     const finish = (settle, value) => {
       clearTimeout(timer);
@@ -720,7 +1022,20 @@ function applyManualMappings({ unresolvedRefs, manualMappings, leetcodeSlugToTit
   };
 }
 
-function buildReport({ leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs }) {
+function emptyDifficultyCounts() {
+  return { easy: 0, medium: 0, hard: 0, unknown: 0 };
+}
+
+function addDifficultyCount(bucket, difficulty) {
+  if (difficulty === "Easy") bucket.easy += 1;
+  else if (difficulty === "Medium") bucket.medium += 1;
+  else if (difficulty === "Hard") bucket.hard += 1;
+  else bucket.unknown += 1;
+}
+
+function buildReport({
+  leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs, titleToDifficulty = new Map(), titleToSlug = new Map()
+}) {
   const lcNormalized = new Map();
   for (const title of leetcodeTitles) lcNormalized.set(normalizeTitle(title), title);
 
@@ -734,14 +1049,36 @@ function buildReport({ leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs })
   const both = [];
   const leetcodeOnly = [];
   const neetcodeOnly = [];
+  const problemDifficulties = {};
+  const problemSlugs = {};
+  const difficulties = {
+    unique: emptyDifficultyCounts(),
+    leetcode: emptyDifficultyCounts(),
+    neetcode: emptyDifficultyCounts(),
+    both: emptyDifficultyCounts()
+  };
 
   for (const key of unionKeys) {
     const lcTitle = lcNormalized.get(key);
     const ncTitle = ncNormalized.get(key);
     const title = lcTitle || ncTitle || key;
-    if (lcTitle && ncTitle) both.push(title);
-    else if (lcTitle) leetcodeOnly.push(title);
-    else neetcodeOnly.push(title);
+    const difficulty = titleToDifficulty.get(key) || "";
+    if (difficulty) problemDifficulties[title] = difficulty;
+    const slug = titleToSlug.get(key);
+    if (slug) problemSlugs[title] = slug;
+
+    addDifficultyCount(difficulties.unique, difficulty);
+    if (lcTitle) addDifficultyCount(difficulties.leetcode, difficulty);
+    if (ncTitle) addDifficultyCount(difficulties.neetcode, difficulty);
+
+    if (lcTitle && ncTitle) {
+      both.push(title);
+      addDifficultyCount(difficulties.both, difficulty);
+    } else if (lcTitle) {
+      leetcodeOnly.push(title);
+    } else {
+      neetcodeOnly.push(title);
+    }
   }
 
   both.sort();
@@ -757,6 +1094,9 @@ function buildReport({ leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs })
       leetcodeOnly: leetcodeOnly.length,
       neetcodeOnly: neetcodeOnly.length
     },
+    difficulties,
+    problemDifficulties,
+    problemSlugs,
     sets: {
       both,
       leetcodeOnly,
@@ -768,7 +1108,9 @@ function buildReport({ leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs })
 
 // Runs both in the worker and, serialized, inside a leetcode.com page, so it must not
 // reference anything outside its own body.
-async function scrapeLeetCodeInPage({ includeSolved, includeCatalog, catalogOptional, maxAttempts }) {
+async function scrapeLeetCodeInPage({
+  includeSolved, expectedSolved = 0, includeCatalog, catalogOptional, maxAttempts
+}) {
   const PAGE_SIZE = 100;
   const CONCURRENCY = 6;
   const TIMEOUT_MS = 15_000;
@@ -787,6 +1129,7 @@ async function scrapeLeetCodeInPage({ includeSolved, includeCatalog, catalogOpti
         questions: data {
           title
           titleSlug
+          difficulty
         }
       }
     }
@@ -838,19 +1181,28 @@ async function scrapeLeetCodeInPage({ includeSolved, includeCatalog, catalogOpti
       error.graphQLError = true;
       throw error;
     }
-    if (filters.status && json?.data?.userStatus?.isSignedIn === false) {
+    const block = json?.data?.problemsetQuestionList;
+    const isSignedIn = json?.data?.userStatus?.isSignedIn;
+    // Without a confirmed sign-in, "0 solved" cannot be told apart from being signed out.
+    if (filters.status && (isSignedIn === false || (!isSignedIn && block?.total === 0))) {
       const error = new Error("You are signed out of LeetCode. Open leetcode.com, sign in, then retry.");
       error.signedOut = true;
       throw error;
     }
-    const block = json?.data?.problemsetQuestionList;
     if (!Array.isArray(block?.questions) || !Number.isInteger(block.total) || block.total < 0) {
       throw new Error("LeetCode GraphQL returned an invalid question list.");
     }
     return block;
   }
 
-  async function fetchAll(filters) {
+  // Pages the caller expects to exist are requested along with the first one, to save a round trip.
+  async function fetchAll(filters, expectedTotal = 0) {
+    const early = new Map();
+    for (let skip = PAGE_SIZE; skip < expectedTotal && early.size < CONCURRENCY - 1; skip += PAGE_SIZE) {
+      const promise = fetchPage(filters, skip);
+      promise.catch(() => {}); // Reported when the page is used, if it is.
+      early.set(skip, promise);
+    }
     const first = await fetchPage(filters, 0);
     const questions = [...first.questions];
     // The server may cap pages below the requested size, so step by what it returned.
@@ -863,7 +1215,7 @@ async function scrapeLeetCodeInPage({ includeSolved, includeCatalog, catalogOpti
         nextSkip += step;
         const end = Math.min(nextSkip, first.total);
         while (skip < end) {
-          const page = await fetchPage(filters, skip);
+          const page = await (early.get(skip) || fetchPage(filters, skip));
           if (!page.questions.length) break;
           questions.push(...page.questions);
           skip += page.questions.length;
@@ -876,21 +1228,31 @@ async function scrapeLeetCodeInPage({ includeSolved, includeCatalog, catalogOpti
   }
 
   try {
-    const solved = includeSolved ? await fetchAll({ status: "AC" }) : [];
+    const solved = includeSolved ? await fetchAll({ status: "AC" }, expectedSolved) : [];
     let catalog = null;
+    let catalogDifficulties = null;
     if (includeCatalog) {
       try {
         const questions = await fetchAll({});
         if (!questions.length) throw new Error("LeetCode returned an empty problem catalog.");
         catalog = Object.fromEntries(questions.map((q) => [q.titleSlug, q.title]));
+        catalogDifficulties = {};
+        for (const q of questions) {
+          if (q.difficulty) catalogDifficulties[q.titleSlug] = q.difficulty;
+        }
       } catch (error) {
         if (!catalogOptional) throw error;
       }
     }
     return {
       ok: true,
-      solvedRows: solved.map((q) => ({ title: q.title, slug: q.titleSlug })),
-      catalog
+      solvedRows: solved.map((q) => ({
+        title: q.title,
+        slug: q.titleSlug,
+        difficulty: q.difficulty || ""
+      })),
+      catalog,
+      catalogDifficulties
     };
   } catch (error) {
     return {
@@ -992,6 +1354,9 @@ async function scrapeNeetCodeCompletedInPage() {
             for (const row of allReq.result || []) {
               const value = row?.value || row;
               const idToken = value?.stsTokenManager?.accessToken;
+              // Guest sessions have no progress of their own, so they count as signed out.
+              const provider = decodeJwtPayload(idToken)?.firebase?.sign_in_provider;
+              if (value?.isAnonymous === true || provider === "anonymous") continue;
               if (idToken && String(idToken).startsWith("eyJ")) {
                 const expirationMs = parseExpirationMs(idToken, value?.stsTokenManager?.expirationTime);
                 const refreshToken = String(value?.stsTokenManager?.refreshToken || "");
@@ -1042,7 +1407,11 @@ async function scrapeNeetCodeCompletedInPage() {
           }).toString()
         },
         "Firebase token refresh"
-      );
+      ).catch((error) => {
+        // Firebase answers 400 when the saved login has expired or been revoked.
+        error.signedOut = error.status === 400;
+        throw error;
+      });
       if (!json?.id_token) {
         throw new Error("Firebase token refresh response missing id_token.");
       }
@@ -1062,10 +1431,7 @@ async function scrapeNeetCodeCompletedInPage() {
         },
         "NeetCode callableFunctionHttp"
       );
-      return {
-        payload: json?.data ?? {},
-        token: { idToken, expirationMs: parseExpirationMs(idToken) }
-      };
+      return { payload: json?.data ?? {} };
     }
 
     async function fetchWithCandidate(candidate) {
@@ -1086,7 +1452,7 @@ async function scrapeNeetCodeCompletedInPage() {
       return {
         ok: false,
         signedOut: true,
-        error: "Could not read NeetCode Firebase auth token. Open neetcode.io, sign in, then retry."
+        error: "You are signed out of NeetCode. Open neetcode.io, sign in, then retry."
       };
     }
 
@@ -1099,11 +1465,11 @@ async function scrapeNeetCodeCompletedInPage() {
       }
     }
 
-    if (lastError?.status === 401) {
+    if (lastError?.status === 401 || lastError?.signedOut) {
       return {
         ok: false,
-        error:
-          "NeetCode auth token was rejected (401). Open neetcode.io, sign out/in, then run sync again."
+        signedOut: true,
+        error: "Your NeetCode login has expired. Open neetcode.io, sign out and back in, then retry."
       };
     }
     throw lastError;
