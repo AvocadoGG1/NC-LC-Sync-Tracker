@@ -161,7 +161,6 @@ def authorize(client_json: str | None) -> None:
         sys.exit("Google returned no refresh token. Remove the app's access at "
                  "https://myaccount.google.com/permissions and run auth again.")
     creds["refresh_token"] = tokens["refresh_token"]
-    creds.pop("item_id", None)
     creds.setdefault("publisher_id", "")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(creds, indent=2), encoding="utf-8")
