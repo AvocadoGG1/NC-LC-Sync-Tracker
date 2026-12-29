@@ -545,3 +545,99 @@ test("shows sign-in problems on open, but never over a sync's own answer", async
   await flushMicrotasks(20);
   assert.equal(elements.signInNotice.classList.contains("hidden"), true);
 });
+
+test("un-hides totals and problem list when live sign-in check clears a signed-out state", async () => {
+  const result = {
+    ...makeSyncResult({ uniqueSolved: 2, leetcodeSolved: 2, neetcodeCompleted: 0, both: 0 }),
+    difficulties: { unique: { easy: 2, medium: 0, hard: 0, unknown: 0 } }
+  };
+  let resolveCheck;
+  const { elements } = popupFixture((msg) => {
+    if (msg.type === "getLastSyncResult") return { ok: true, result };
+    if (msg.type === "getDiagnostics") return { ok: true, result: { health: { status: "error", signedOutSites: ["neetcode"] } } };
+    if (msg.type === "getSyncStatus") return { ok: true, isSyncing: false };
+    if (msg.type === "checkSignIn") {
+      if (msg.site === "neetcode") return new Promise((resolve) => { resolveCheck = resolve; });
+      return { ok: true, result: { signedOut: false } };
+    }
+    return { ok: true, result: null };
+  });
+
+  await flushMicrotasks(20);
+  assert.equal(elements.signInNotice.classList.contains("hidden"), false);
+  assert.equal(elements.totals.classList.contains("hidden"), true);
+  assert.equal(elements.difficulty.classList.contains("hidden"), true);
+  assert.equal(elements.problemsSection.classList.contains("hidden"), true);
+
+  resolveCheck({ ok: true, result: { signedOut: false } });
+  await flushMicrotasks(20);
+  assert.equal(elements.signInNotice.classList.contains("hidden"), true);
+  assert.equal(elements.totals.classList.contains("hidden"), false);
+  assert.equal(elements.difficulty.classList.contains("hidden"), false);
+  assert.equal(elements.problemsSection.classList.contains("hidden"), false);
+});
+
+test("keeps live sign-in state when diagnostics refresh on copy debug or mapping edits", async () => {
+  // Case 1: last sync said signed out, live check found signed in -> Copy Debug must not bring notice back.
+  const cleared = popupFixture((msg) => {
+    if (msg.type === "getLastSyncResult") return { ok: true, result: makeSyncResult() };
+    if (msg.type === "getDiagnostics") return { ok: true, result: { health: { status: "error", signedOutSites: ["neetcode"] } } };
+    if (msg.type === "getSyncStatus") return { ok: true, isSyncing: false };
+    if (msg.type === "checkSignIn") return { ok: true, result: { signedOut: false } };
+    return { ok: true, result: null };
+  });
+  await flushMicrotasks(20);
+  assert.equal(cleared.elements.signInNotice.classList.contains("hidden"), true);
+  await cleared.elements.copyDebugBtn.click();
+  await flushMicrotasks(20);
+  assert.equal(cleared.elements.signInNotice.classList.contains("hidden"), true);
+
+  // Case 2: last sync succeeded, live check found signed out -> Copy Debug and mapping save must keep notice.
+  const result = makeSyncResult({
+    unresolvedDetails: [{ ref: "duplicate-value", key: "duplicate-value", suggestions: [] }]
+  });
+  const detected = popupFixture((msg) => {
+    if (msg.type === "getLastSyncResult") return { ok: true, result };
+    if (msg.type === "getDiagnostics") return { ok: true, result: { health: { status: "success", signedOutSites: [] } } };
+    if (msg.type === "getSyncStatus") return { ok: true, isSyncing: false };
+    if (msg.type === "checkSignIn") return { ok: true, result: { signedOut: msg.site === "neetcode" } };
+    if (msg.type === "saveManualMapping") return { ok: true, result: { key: "duplicate-value", title: msg.title, syncResult: makeSyncResult() } };
+    return { ok: true, result: null };
+  });
+  await flushMicrotasks(20);
+  assert.equal(detected.elements.signInNotice.classList.contains("hidden"), false);
+  await detected.elements.copyDebugBtn.click();
+  await flushMicrotasks(20);
+  assert.equal(detected.elements.signInNotice.classList.contains("hidden"), false);
+
+  const input = detected.elements.mappingList.querySelectorAll(".mapping-input")[0];
+  const saveBtn = detected.elements.mappingList.querySelectorAll(".save-btn")[0];
+  input.value = "Contains Duplicate";
+  await saveBtn.click();
+  await flushMicrotasks(20);
+  assert.equal(detected.elements.signInNotice.classList.contains("hidden"), false);
+});
+
+test("reverts settings controls when saveSettings fails", async () => {
+  const { elements } = popupFixture((msg) => {
+    if (msg.type === "getLastSyncResult") return { ok: true, result: null };
+    if (msg.type === "getDiagnostics") return { ok: true, result: { health: null } };
+    if (msg.type === "getSyncStatus") return { ok: true, isSyncing: false };
+    if (msg.type === "getSettings") return { ok: true, result: { showBadge: true, autoSyncIntervalMinutes: 60 } };
+    if (msg.type === "saveSettings") return { ok: false, error: "Storage quota exceeded" };
+    return { ok: true, result: null };
+  });
+  await flushMicrotasks(20);
+  assert.equal(elements.badgeToggle.checked, true);
+  assert.equal(elements.autoSyncSelect.value, "60");
+
+  elements.badgeToggle.checked = false;
+  await elements.badgeToggle.fire("change");
+  assert.match(elements.status.textContent, /Save settings failed:.*Storage quota exceeded/);
+  assert.equal(elements.badgeToggle.checked, true);
+
+  elements.autoSyncSelect.value = "360";
+  await elements.autoSyncSelect.fire("change");
+  assert.match(elements.status.textContent, /Save settings failed:.*Storage quota exceeded/);
+  assert.equal(elements.autoSyncSelect.value, "60");
+});

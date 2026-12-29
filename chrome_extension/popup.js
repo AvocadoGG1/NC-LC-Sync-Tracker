@@ -42,6 +42,8 @@ let currentResult = null;
 let isSyncing = false;
 let syncCount = 0;
 let lastDiagnostics = null;
+let liveSignedOutSites = null;
+let currentSettings = { showBadge: false, autoSyncIntervalMinutes: 0 };
 
 syncBtn.addEventListener("click", async () => {
   await runSync();
@@ -161,14 +163,15 @@ async function init() {
 // Best effort: a sync reports sign-in problems itself, so answers from before it started are dropped.
 async function checkSignIn(reuse = false) {
   const startedAtSync = syncCount;
-  const signedOut = new Set(lastDiagnostics?.health?.signedOutSites || []);
+  const signedOut = new Set(liveSignedOutSites ?? (lastDiagnostics?.health?.signedOutSites || []));
   await Promise.all(signInSites.map(async ({ site }) => {
     const response = await sendMessage({ type: "checkSignIn", site, reuse }).catch(() => null);
     const answer = response?.result?.signedOut;
     if (syncCount !== startedAtSync || typeof answer !== "boolean") return;
     if (answer) signedOut.add(site);
     else signedOut.delete(site);
-    renderSignInNotice([...signedOut]);
+    liveSignedOutSites = [...signedOut];
+    renderSignInNotice(liveSignedOutSites);
   }));
 }
 
@@ -188,6 +191,7 @@ function setSyncUiState(syncing) {
 async function runSync() {
   if (isSyncing) return;
   syncCount += 1;
+  liveSignedOutSites = null;
   setSyncUiState(true);
   setStatus("Syncing LeetCode and NeetCode...");
   const stopTimer = startTimer();
@@ -427,8 +431,12 @@ function downloadFile(name, type, content) {
 }
 
 function renderSettings(settings) {
-  badgeToggleEl.checked = Boolean(settings?.showBadge);
-  autoSyncSelectEl.value = String(settings?.autoSyncIntervalMinutes ?? 0);
+  currentSettings = {
+    showBadge: Boolean(settings?.showBadge),
+    autoSyncIntervalMinutes: settings?.autoSyncIntervalMinutes ?? 0
+  };
+  badgeToggleEl.checked = currentSettings.showBadge;
+  autoSyncSelectEl.value = String(currentSettings.autoSyncIntervalMinutes);
 }
 
 async function saveSettings(settings) {
@@ -438,6 +446,7 @@ async function saveSettings(settings) {
     renderSettings(response.result);
     setStatus("Settings saved.");
   } catch (error) {
+    renderSettings(currentSettings);
     setStatus(`Save settings failed: ${String(error?.message || error)}`);
   }
 }
@@ -497,13 +506,18 @@ function renderSignInNotice(signedOutSites) {
     else entry.link.classList.add("hidden");
   }
   signInNoticeEl.classList.add("hidden");
-  if (!signedOut.length) return;
 
   // A zero for a signed-out site is not a real count, so do not show results based on it.
   const hasRealTotals = currentResult && signedOut.every(({ total }) => currentResult.totals?.[total] > 0);
-  if (!hasRealTotals) {
+  if (hasRealTotals) {
+    totalsEl.classList.remove("hidden");
+    problemsSectionEl.classList.remove("hidden");
+    if (currentResult.difficulties?.unique) difficultyEl.classList.remove("hidden");
+  } else {
     for (const el of [totalsEl, difficultyEl, problemsSectionEl]) el.classList.add("hidden");
   }
+  if (!signedOut.length) return;
+
   const names = signedOut.map(({ name }) => name).join(" or ");
   signInTextEl.textContent =
     `You're not signed in to ${names}. Sign in, then run sync again.` +
@@ -512,7 +526,7 @@ function renderSignInNotice(signedOutSites) {
 }
 
 function renderDiagnostics(diagnostics) {
-  renderSignInNotice(diagnostics?.health?.signedOutSites || []);
+  renderSignInNotice(liveSignedOutSites ?? (diagnostics?.health?.signedOutSites || []));
   if (!diagnostics) {
     diagHealthEl.textContent = "Last sync: unknown";
     diagNeetCodeRefsEl.textContent = "NeetCode refs: unknown";
