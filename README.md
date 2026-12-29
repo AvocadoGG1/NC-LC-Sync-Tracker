@@ -98,7 +98,7 @@ After a sync you can also:
 | Permission | Why it's needed |
 | --- | --- |
 | `leetcode.com` and `neetcode.io` | To read your solved problems using the accounts you're signed in to |
-| `tabs` and `scripting` | To reuse open tabs or open a temporary background tab when needed to read your progress |
+| `scripting` | To read your progress from an open tab or a temporary background tab when needed |
 | `storage` | To save your last sync, settings and manual matches in the browser |
 | `alarms` | To run automatic syncs, if you turn them on |
 | `cookies` | To see instantly whether you're signed in to LeetCode. It only checks that the login cookie exists |

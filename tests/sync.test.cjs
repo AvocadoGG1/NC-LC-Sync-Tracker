@@ -720,3 +720,9 @@ test("treats an empty LeetCode page before total as an error and tolerates sligh
     assert.equal(inflated.result.totals.leetcodeSolved, count);
   }
 });
+
+test("manifest requests only required permissions and omits unused tabs permission", () => {
+  const manifest = JSON.parse(readFileSync(resolve(extensionDir, "manifest.json"), "utf8"));
+  assert.deepEqual(manifest.permissions, ["storage", "scripting", "alarms", "cookies"]);
+  assert.deepEqual(manifest.host_permissions, ["https://leetcode.com/*", "https://neetcode.io/*"]);
+});

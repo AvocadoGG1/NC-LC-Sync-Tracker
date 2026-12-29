@@ -6,7 +6,6 @@
   "description": "Sync solved problems between NeetCode and LeetCode with unique counting.",
   "permissions": [
     "storage",
-    "tabs",
     "scripting",
     "alarms",
     "cookies"

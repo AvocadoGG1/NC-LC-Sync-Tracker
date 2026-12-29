@@ -45,7 +45,7 @@ After reloading the extension:
 ## Notes
 
 - LeetCode is read directly. NeetCode keeps its login in the page, so sync uses a NeetCode tab you have open or briefly opens a tiny background page and closes it.
-- Opening the popup checks whether you are signed in to both sites, at most every 10 minutes once confirmed.
+- Opening the popup checks whether you are signed in to both sites, and reuses that check for up to 30 seconds if you sync right away.
 - The LeetCode problem catalog is cached for 24 hours and refreshed early when an unknown NeetCode problem appears.
 - If NeetCode token cannot be read, sign out/in on `neetcode.io` and retry.
 - If sync says you are signed out of LeetCode, sign in on `leetcode.com` and retry.
