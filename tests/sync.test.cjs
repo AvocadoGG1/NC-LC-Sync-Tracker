@@ -19,15 +19,16 @@ function jwt(expirationMs) {
 
 // `direct` controls what LeetCode answers to the worker itself; pages always get the normal reply.
 function fixture({
-  completed = [], manualMappings = {}, graphQLError = false, direct = {}, signedIn = true,
+  completed = [], completedEnvelope = null, manualMappings = {}, graphQLError = false, direct = {}, signedIn = true,
   catalog = [twoSum, validAnagram, containsDuplicate], idToken = "eyJfixture", stsExtra = {},
   hasAuth = true, authExtra = {}, statusUnknown = false, refreshStatus = 200, openTabs = [], session = {}, lightPageFails = false, sleepingTabs = false, neetcodeHangs = false, leetcodeHangs = false, rejectTokens = [], failuresBeforeSuccess = 0,
+  emptyPageSkips = [], alwaysEmptySkip = null, totalInflation = 0,
   loginCookie = true, local = {}, alarm = null, badgeFails = false
 } = {}) {
   const storage = { manualRefMappings: manualMappings, ...local };
   const alarms = { current: alarm, created: 0, fire: null };
   const badge = { text: null };
-  const state = { loginCookie, completed, catalog, signedIn, requests: [], writes: [], urls: [], tabsCreated: 0, dbOpen: 0, peak: 0, failuresBeforeSuccess };
+  const state = { loginCookie, completed, completedEnvelope, catalog, signedIn, requests: [], writes: [], urls: [], tabsCreated: 0, dbOpen: 0, peak: 0, failuresBeforeSuccess, emptyPageSkips: [...emptyPageSkips], alwaysEmptySkip, totalInflation };
   const tabs = new Map(openTabs.map((tab) => [tab.id, { status: "complete", active: false, ...tab }]));
   let nextId = 100;
   let listener;
@@ -92,9 +93,13 @@ function fixture({
       const solvedList = state.solved || [twoSum, validAnagram];
       const isSignedIn = state.signedIn && !(from === "worker" && direct.signedOut);
       const all = solved ? (isSignedIn ? solvedList : []) : state.catalog;
+      const dropIdx = solved ? state.emptyPageSkips.indexOf(skip) : -1;
+      const forceEmpty = solved && (state.alwaysEmptySkip === skip || dropIdx >= 0);
+      if (dropIdx >= 0) state.emptyPageSkips.splice(dropIdx, 1);
+      const questions = forceEmpty ? [] : all.slice(skip, skip + limit);
       return reply({ data: {
         userStatus: statusUnknown ? null : { isSignedIn },
-        problemsetQuestionList: { total: all.length, questions: all.slice(skip, skip + limit) }
+        problemsetQuestionList: { total: all.length + (solved ? state.totalInflation : 0), questions }
       } });
     }
     if (url.startsWith("https://securetoken.googleapis.com/")) {
@@ -107,7 +112,7 @@ function fixture({
     request.kind = "neetcode";
     if (neetcodeHangs) return new Promise(() => {});
     if (rejectTokens.includes(headers.Authorization.replace("Bearer ", ""))) return refuse(401);
-    return reply({ data: state.completed });
+    return reply(state.completedEnvelope !== null ? state.completedEnvelope : { data: state.completed });
   };
 
   // Short waits run 50x faster. Longer ones (request and tab timeouts) keep their length but
@@ -650,4 +655,68 @@ test("skips an open tab that is asleep", async () => {
   assert.equal((await f.send({ type: "runSync" })).ok, true);
   assert.deepEqual(f.state.urls, ["https://neetcode.io/robots.txt"]);
   assert.deepEqual([...f.tabs.keys()], [2]);
+});
+
+test("rejects unusable NeetCode replies instead of overwriting totals with zero", async () => {
+  const f = fixture({ completed: ["two-sum", "contains-duplicate"] });
+  const initial = await f.send({ type: "runSync" });
+  assert.equal(initial.result.totals.uniqueSolved, 3);
+  assert.equal(initial.result.totals.neetcodeCompleted, 2);
+  const saved = structuredClone(f.storage.lastSyncResult);
+
+  for (const envelope of [
+    { data: null },
+    {},
+    { error: { message: "Backend error" } },
+    { data: { error: "Failed to load" } },
+    { data: { ok: false, message: "Bad request" } },
+    { data: { status: "error", message: "Boom" } }
+  ]) {
+    f.state.completedEnvelope = envelope;
+    const response = await f.send({ type: "runSync" });
+    assert.equal(response.ok, false, `Expected failure for ${JSON.stringify(envelope)}`);
+    assert.equal(f.storage.lastSyncHealth.status, "error");
+    assert.deepEqual(f.storage.lastSyncResult, saved);
+  }
+
+  for (const empty of [{ data: [] }, { data: {} }]) {
+    f.state.completedEnvelope = empty;
+    const response = await f.send({ type: "runSync" });
+    assert.equal(response.ok, true, `Expected genuine empty reply ${JSON.stringify(empty)} to succeed`);
+    assert.equal(response.result.totals.neetcodeCompleted, 0);
+  }
+});
+
+test("treats an empty LeetCode page before total as an error and tolerates slight total inflation", async () => {
+  const make = (n) => Array.from({ length: n }, (_, i) => ({ title: `P ${i}`, titleSlug: `p-${i}` }));
+  const f = fixture();
+  f.state.solved = make(350);
+  const good = await f.send({ type: "runSync" });
+  assert.equal(good.result.totals.leetcodeSolved, 350);
+  const saved = structuredClone(f.storage.lastSyncResult);
+
+  // Persistent empty middle page must fail and keep the previous sync result.
+  f.state.alwaysEmptySkip = 200;
+  const broken = await f.send({ type: "runSync" });
+  assert.equal(broken.ok, false);
+  assert.equal(f.storage.lastSyncHealth.status, "error");
+  assert.deepEqual(f.storage.lastSyncResult, saved);
+
+  // A transient empty page should be retried and succeed with the full count.
+  f.state.alwaysEmptySkip = null;
+  f.state.emptyPageSkips = [200];
+  f.state.requests.length = 0;
+  const retried = await f.send({ type: "runSync" });
+  assert.equal(retried.ok, true);
+  assert.equal(retried.result.totals.leetcodeSolved, 350);
+  assert.equal(f.count("solved", "page"), 0);
+
+  // Slightly inflated total at the tail should still succeed.
+  for (const count of [348, 300]) {
+    f.state.solved = make(count);
+    f.state.totalInflation = 2;
+    const inflated = await f.send({ type: "runSync" });
+    assert.equal(inflated.ok, true);
+    assert.equal(inflated.result.totals.leetcodeSolved, count);
+  }
 });

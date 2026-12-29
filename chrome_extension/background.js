@@ -1160,39 +1160,50 @@ async function scrapeLeetCodeInPage({
     }
   }
 
+  const allowedShortfall = (total) => Math.min(10, Math.ceil(total * 0.05));
+
   async function fetchPage(filters, skip) {
     const body = JSON.stringify({
       query,
       variables: { categorySlug: "", skip, limit: PAGE_SIZE, filters }
     });
-    let json;
     for (let attempt = 1; ; attempt += 1) {
       try {
-        json = await postOnce(body);
-        break;
+        const json = await postOnce(body);
+        if (json?.errors?.length) {
+          const error = new Error(`LeetCode GraphQL error: ${json.errors[0]?.message || "Request failed"}`);
+          error.graphQLError = true;
+          error.permanent = true;
+          throw error;
+        }
+        const block = json?.data?.problemsetQuestionList;
+        const isSignedIn = json?.data?.userStatus?.isSignedIn;
+        // Without a confirmed sign-in, "0 solved" cannot be told apart from being signed out.
+        if (filters.status && (isSignedIn === false || (!isSignedIn && block?.total === 0))) {
+          const error = new Error("You are signed out of LeetCode. Open leetcode.com, sign in, then retry.");
+          error.signedOut = true;
+          error.permanent = true;
+          throw error;
+        }
+        if (!Array.isArray(block?.questions) || !Number.isInteger(block.total) || block.total < 0) {
+          const error = new Error("LeetCode GraphQL returned an invalid question list.");
+          error.permanent = true;
+          throw error;
+        }
+        // Retry empty pages well before total, while tolerating a slightly inflated total at the tail.
+        if (
+          !block.questions.length &&
+          block.total > 0 &&
+          (skip === 0 || block.total - skip > allowedShortfall(block.total))
+        ) {
+          throw new Error(`LeetCode returned an empty question page at offset ${skip}.`);
+        }
+        return block;
       } catch (error) {
         if (error.permanent || attempt >= maxAttempts) throw error;
         await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
       }
     }
-
-    if (json?.errors?.length) {
-      const error = new Error(`LeetCode GraphQL error: ${json.errors[0]?.message || "Request failed"}`);
-      error.graphQLError = true;
-      throw error;
-    }
-    const block = json?.data?.problemsetQuestionList;
-    const isSignedIn = json?.data?.userStatus?.isSignedIn;
-    // Without a confirmed sign-in, "0 solved" cannot be told apart from being signed out.
-    if (filters.status && (isSignedIn === false || (!isSignedIn && block?.total === 0))) {
-      const error = new Error("You are signed out of LeetCode. Open leetcode.com, sign in, then retry.");
-      error.signedOut = true;
-      throw error;
-    }
-    if (!Array.isArray(block?.questions) || !Number.isInteger(block.total) || block.total < 0) {
-      throw new Error("LeetCode GraphQL returned an invalid question list.");
-    }
-    return block;
   }
 
   // Pages the caller expects to exist are requested along with the first one, to save a round trip.
@@ -1216,7 +1227,12 @@ async function scrapeLeetCodeInPage({
         const end = Math.min(nextSkip, first.total);
         while (skip < end) {
           const page = await (early.get(skip) || fetchPage(filters, skip));
-          if (!page.questions.length) break;
+          if (!page.questions.length) {
+            if (end < first.total) {
+              throw new Error(`LeetCode returned an empty question page at offset ${skip}.`);
+            }
+            break;
+          }
           questions.push(...page.questions);
           skip += page.questions.length;
         }
@@ -1224,6 +1240,9 @@ async function scrapeLeetCodeInPage({
     }
 
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    if (first.total - questions.length > allowedShortfall(first.total)) {
+      throw new Error(`LeetCode returned ${questions.length} of ${first.total} expected questions.`);
+    }
     return questions.filter((question) => question?.title && question?.titleSlug);
   }
 
@@ -1418,6 +1437,13 @@ async function scrapeNeetCodeCompletedInPage() {
       return json.id_token;
     }
 
+    function formatApiError(err) {
+      if (err && typeof err === "object") {
+        return String(err.message || err.status || JSON.stringify(err));
+      }
+      return String(err);
+    }
+
     async function fetchCompletedProblems(idToken) {
       const json = await postForJson(
         "https://neetcode.io/api/callableFunctionHttp",
@@ -1431,7 +1457,29 @@ async function scrapeNeetCodeCompletedInPage() {
         },
         "NeetCode callableFunctionHttp"
       );
-      return { payload: json?.data ?? {} };
+      if (!json || typeof json !== "object" || Array.isArray(json)) {
+        throw new Error("NeetCode returned an invalid response.");
+      }
+      if (json.error) {
+        throw new Error(`NeetCode error: ${formatApiError(json.error)}`);
+      }
+      const payload = json.data;
+      if (payload == null || typeof payload !== "object") {
+        throw new Error("NeetCode returned an empty or invalid payload.");
+      }
+      if (!Array.isArray(payload)) {
+        if (payload.error) {
+          throw new Error(`NeetCode error: ${formatApiError(payload.error)}`);
+        }
+        if (
+          payload.ok === false ||
+          payload.success === false ||
+          (typeof payload.status === "string" && payload.status.toLowerCase() === "error")
+        ) {
+          throw new Error(`NeetCode error: ${payload.message || "Request failed"}`);
+        }
+      }
+      return { payload };
     }
 
     async function fetchWithCandidate(candidate) {
