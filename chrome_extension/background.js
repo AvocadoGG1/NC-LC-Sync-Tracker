@@ -164,7 +164,7 @@ async function performSync() {
           ? {}
           : { [CATALOG_KEY]: catalog })
       });
-      await writeSyncHealth({ status: "success", ...healthTiming(), error: null, result });
+      await writeSyncHealth({ status: "success", ...healthTiming(), error: null });
       await updateBadge(result);
       return result;
     });
@@ -175,8 +175,7 @@ async function performSync() {
       status: "error",
       ...healthTiming(),
       error: errorMessage(error),
-      signedOutSites: error?.signedOutSites,
-      result: null
+      signedOutSites: error?.signedOutSites
     });
     throw error;
   }
@@ -188,18 +187,6 @@ function normalizeDifficulty(value) {
   if (clean === "medium") return "Medium";
   if (clean === "hard") return "Hard";
   return "";
-}
-
-function buildTitleToDifficulty(slugToTitle, slugToDifficulty) {
-  const out = new Map();
-  if (!slugToTitle || !slugToDifficulty) return out;
-  for (const [slug, title] of Object.entries(slugToTitle)) {
-    const difficulty = normalizeDifficulty(slugToDifficulty[slug]);
-    if (!difficulty) continue;
-    const key = normalizeTitle(title);
-    if (key && !out.has(key)) out.set(key, difficulty);
-  }
-  return out;
 }
 
 function buildTitleToSlug(slugToTitle) {
@@ -244,7 +231,7 @@ function computeResult(inputs, slugToTitle, manualMappings, slugToDifficulty = {
     leetcodeTitles: inputs.leetcodeTitles,
     neetcodeTitles: new Set([...nc.titles, ...mappingResult.mappedTitles]),
     unresolvedNeetcodeRefs: mappingResult.unresolvedRefs,
-    titleToDifficulty: buildTitleToDifficulty(slugToTitle, slugToDifficulty),
+    slugToDifficulty,
     titleToSlug: buildTitleToSlug(slugToTitle)
   });
   return {
@@ -282,7 +269,7 @@ async function checkSignIn(site, reuse) {
 }
 
 async function writeSyncHealth({
-  status, startedAt, endedAt, durationMs, siteDurationsMs, error, signedOutSites = [], result
+  status, startedAt, endedAt, durationMs, siteDurationsMs, error, signedOutSites = []
 }) {
   const data = await chrome.storage.local.get(SYNC_HEALTH_KEY);
   const previous = data?.[SYNC_HEALTH_KEY] || {};
@@ -295,19 +282,7 @@ async function writeSyncHealth({
     siteDurationsMs,
     lastError: error || null,
     signedOutSites,
-    lastSuccessAt: status === "success" ? endedAt || null : previous?.lastSuccessAt || null,
-    uniqueSolved:
-      status === "success"
-        ? Number(result?.totals?.uniqueSolved || 0)
-        : Number(previous?.uniqueSolved || 0),
-    unresolvedCount:
-      status === "success"
-        ? Number(result?.mapping?.unresolvedCount || 0)
-        : Number(previous?.unresolvedCount || 0),
-    mappedByManual:
-      status === "success"
-        ? Number(result?.mapping?.mappedByManual || 0)
-        : Number(previous?.mappedByManual || 0)
+    lastSuccessAt: status === "success" ? endedAt || null : previous?.lastSuccessAt || null
   };
   await chrome.storage.local.set({ [SYNC_HEALTH_KEY]: next });
   return next;
@@ -479,7 +454,7 @@ function updateManualMappings(update) {
 // Re-applies mappings to the last synced data without any network access.
 // Returns null when there is nothing stored to recompute from.
 async function recomputeLastResult(mappings) {
-  const data = await chrome.storage.local.get([SYNC_INPUTS_KEY, CATALOG_KEY, SYNC_HEALTH_KEY]);
+  const data = await chrome.storage.local.get([SYNC_INPUTS_KEY, CATALOG_KEY]);
   const inputs = data[SYNC_INPUTS_KEY];
   const catalog = data[CATALOG_KEY];
   if (!inputs || !catalog?.slugToTitle) return null;
@@ -490,16 +465,7 @@ async function recomputeLastResult(mappings) {
     mappings,
     catalog.slugToDifficulty || {}
   );
-  const updates = { [SYNC_RESULT_KEY]: result };
-  if (data[SYNC_HEALTH_KEY]) {
-    updates[SYNC_HEALTH_KEY] = {
-      ...data[SYNC_HEALTH_KEY],
-      uniqueSolved: result.totals.uniqueSolved,
-      unresolvedCount: result.mapping.unresolvedCount,
-      mappedByManual: result.mapping.mappedByManual
-    };
-  }
-  await chrome.storage.local.set(updates);
+  await chrome.storage.local.set({ [SYNC_RESULT_KEY]: result });
   await updateBadge(result);
   return result;
 }
@@ -801,9 +767,6 @@ async function createHiddenTab(url, expectedHost, maxAttempts, loadTimeoutMs) {
       await updateTemporaryTabs((ids) => [...ids, tabId]);
       await waitForTabComplete(tabId, loadTimeoutMs);
       const current = await chrome.tabs.get(tabId);
-      if (isErrorPageUrl(current?.url)) {
-        throw new Error(`Opened browser error page: ${current?.url || "unknown"}`);
-      }
       if (!tabUrlMatchesHost(current?.url, expectedHost)) {
         throw new Error(`Unexpected tab URL: ${current?.url || "unknown"}`);
       }
@@ -877,12 +840,8 @@ async function closeOrphanedTabs() {
   }
 }
 
-function isErrorPageUrl(url) {
-  return typeof url === "string" && (url.startsWith("chrome-error://") || url.startsWith("edge-error://"));
-}
-
 function tabUrlMatchesHost(url, expectedHost) {
-  if (!url || !expectedHost) return false;
+  if (!url) return false;
   try {
     const parsed = new URL(url);
     return parsed.hostname === expectedHost || parsed.hostname.endsWith(`.${expectedHost}`);
@@ -1034,7 +993,7 @@ function addDifficultyCount(bucket, difficulty) {
 }
 
 function buildReport({
-  leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs, titleToDifficulty = new Map(), titleToSlug = new Map()
+  leetcodeTitles, neetcodeTitles, unresolvedNeetcodeRefs, slugToDifficulty = {}, titleToSlug = new Map()
 }) {
   const lcNormalized = new Map();
   for (const title of leetcodeTitles) lcNormalized.set(normalizeTitle(title), title);
@@ -1051,29 +1010,21 @@ function buildReport({
   const neetcodeOnly = [];
   const problemDifficulties = {};
   const problemSlugs = {};
-  const difficulties = {
-    unique: emptyDifficultyCounts(),
-    leetcode: emptyDifficultyCounts(),
-    neetcode: emptyDifficultyCounts(),
-    both: emptyDifficultyCounts()
-  };
+  const difficulties = { unique: emptyDifficultyCounts() };
 
   for (const key of unionKeys) {
     const lcTitle = lcNormalized.get(key);
     const ncTitle = ncNormalized.get(key);
     const title = lcTitle || ncTitle || key;
-    const difficulty = titleToDifficulty.get(key) || "";
-    if (difficulty) problemDifficulties[title] = difficulty;
     const slug = titleToSlug.get(key);
     if (slug) problemSlugs[title] = slug;
+    const difficulty = slug ? normalizeDifficulty(slugToDifficulty[slug]) : "";
+    if (difficulty) problemDifficulties[title] = difficulty;
 
     addDifficultyCount(difficulties.unique, difficulty);
-    if (lcTitle) addDifficultyCount(difficulties.leetcode, difficulty);
-    if (ncTitle) addDifficultyCount(difficulties.neetcode, difficulty);
 
     if (lcTitle && ncTitle) {
       both.push(title);
-      addDifficultyCount(difficulties.both, difficulty);
     } else if (lcTitle) {
       leetcodeOnly.push(title);
     } else {

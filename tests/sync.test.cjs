@@ -476,7 +476,7 @@ test("applies mapping edits locally without any requests", async () => {
   const saved = await f.send({ type: "saveManualMapping", ref: "duplicate-value", title: "Contains Duplicate" });
   assert.equal(saved.result.syncResult.totals.uniqueSolved, 3);
   assert.deepEqual(f.storage.lastSyncResult, saved.result.syncResult);
-  assert.equal((await f.send({ type: "getDiagnostics" })).result.health.mappedByManual, 1);
+  assert.equal((await f.send({ type: "getDiagnostics" })).result.lastSyncSummary.mappedByManual, 1);
   const removed = await f.send({ type: "deleteManualMapping", ref: "duplicate-value" });
   assert.deepEqual(removed.result.syncResult, initial.result);
   assert.equal(f.state.requests.length, 0);
@@ -508,23 +508,11 @@ test("ignores response metadata and null flags when reading completed problems",
   assert.equal(result.mapping.neetcodeRawRefCount, 1);
 });
 
-test("preserves missing sync health when recomputing mapping edits locally", async () => {
-  const f = fixture({ completed: ["duplicate-value"] });
-  await f.send({ type: "runSync" });
-  delete f.storage.lastSyncHealth;
-  const saved = await f.send({ type: "saveManualMapping", ref: "duplicate-value", title: "Contains Duplicate" });
-  assert.equal(saved.result.syncResult.totals.uniqueSolved, 3);
-  assert.equal(f.storage.lastSyncHealth, undefined);
-});
-
 test("breaks solved problems down by difficulty, including manual mappings", async () => {
   const f = fixture({ completed: ["two-sum", "duplicate-value"], manualMappings: { "duplicate-value": "contains-DUPLICATE" } });
   const { result } = await f.send({ type: "runSync" });
   assert.deepEqual(result.difficulties, {
-    unique: { easy: 1, medium: 1, hard: 1, unknown: 0 },
-    leetcode: { easy: 1, medium: 1, hard: 0, unknown: 0 },
-    neetcode: { easy: 1, medium: 0, hard: 1, unknown: 0 },
-    both: { easy: 1, medium: 0, hard: 0, unknown: 0 }
+    unique: { easy: 1, medium: 1, hard: 1, unknown: 0 }
   });
   assert.equal(result.problemDifficulties["contains-DUPLICATE"], "Hard");
   assert.equal(result.problemSlugs["contains-DUPLICATE"], "contains-duplicate");

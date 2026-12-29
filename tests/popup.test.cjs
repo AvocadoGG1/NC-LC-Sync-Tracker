@@ -166,8 +166,7 @@ function popupFixture(handler, manifest = { version: "1.2.3" }, diskVersion = ma
   const document = {
     body,
     getElementById: (id) => elements[id] || null,
-    createElement: (tag) => new FakeElement(tag),
-    execCommand: () => true
+    createElement: (tag) => new FakeElement(tag)
   };
   const messages = [];
   const downloads = [];
@@ -177,25 +176,12 @@ function popupFixture(handler, manifest = { version: "1.2.3" }, diskVersion = ma
   }
   const chrome = {
     runtime: {
-      lastError: null,
       getManifest: () => manifest,
       getURL: (path) => `chrome-extension://fixture/${path}`,
       reload() { messages.push("reload"); },
-      sendMessage(payload, callback) {
+      async sendMessage(payload) {
         messages.push(payload);
-        Promise.resolve()
-          .then(() => handler(payload))
-          .then(
-            (response) => {
-              chrome.runtime.lastError = null;
-              callback(structuredClone(response));
-            },
-            (error) => {
-              chrome.runtime.lastError = { message: String(error?.message || error) };
-              callback(undefined);
-              chrome.runtime.lastError = null;
-            }
-          );
+        return structuredClone(await handler(payload));
       }
     }
   };
@@ -259,7 +245,7 @@ test("save and remove mapping update UI locally when syncResult is returned with
     if (msg.type === "getLastSyncResult") return { ok: true, result: initial };
     if (msg.type === "getDiagnostics") {
       diagCalls += 1;
-      return { ok: true, result: { health: { status: "success", mappedByManual: diagCalls > 1 ? 1 : 0 } } };
+      return { ok: true, result: { health: { status: "success" }, lastSyncSummary: { mappedByManual: diagCalls > 1 ? 1 : 0 } } };
     }
     if (msg.type === "getSyncStatus") return { ok: true, isSyncing: false };
     if (msg.type === "saveManualMapping") return { ok: true, result: { key: "duplicate-value", title: msg.title, syncResult: mapped } };

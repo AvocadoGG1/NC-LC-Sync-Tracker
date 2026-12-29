@@ -197,10 +197,7 @@ button:disabled {
   color: #3b0b0b;
 }
 
-.mapping-actions .save-btn {
-  background: #34d399;
-}
-
+.panel,
 .diagnostics {
   margin-top: 10px;
   border: 1px solid rgba(130, 148, 192, 0.25);
@@ -298,14 +295,6 @@ details[open] > summary {
   font-size: 12px;
   color: #c8d4f0;
   text-align: center;
-}
-
-.panel {
-  margin-top: 10px;
-  border: 1px solid rgba(130, 148, 192, 0.25);
-  border-radius: 8px;
-  padding: 8px;
-  background: rgba(14, 24, 43, 0.7);
 }
 
 .panel .hint {

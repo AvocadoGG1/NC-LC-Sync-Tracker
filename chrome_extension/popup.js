@@ -45,13 +45,8 @@ let lastDiagnostics = null;
 let liveSignedOutSites = null;
 let currentSettings = { showBadge: false, autoSyncIntervalMinutes: 0 };
 
-syncBtn.addEventListener("click", async () => {
-  await runSync();
-});
-
-copyDebugBtn.addEventListener("click", async () => {
-  await copyDebugReport();
-});
+syncBtn.addEventListener("click", runSync);
+copyDebugBtn.addEventListener("click", copyDebugReport);
 
 for (const { set, button } of problemFilters) {
   button.addEventListener("click", () => {
@@ -138,10 +133,10 @@ init().catch((error) => {
 
 async function init() {
   const [resultResponse, diagResponse, statusResponse, settingsResponse] = await Promise.all([
-    sendMessage({ type: "getLastSyncResult" }),
-    sendMessage({ type: "getDiagnostics" }),
-    sendMessage({ type: "getSyncStatus" }).catch(() => null),
-    sendMessage({ type: "getSettings" }).catch(() => null)
+    chrome.runtime.sendMessage({ type: "getLastSyncResult" }),
+    chrome.runtime.sendMessage({ type: "getDiagnostics" }),
+    chrome.runtime.sendMessage({ type: "getSyncStatus" }).catch(() => null),
+    chrome.runtime.sendMessage({ type: "getSettings" }).catch(() => null)
   ]);
 
   if (resultResponse?.ok && resultResponse.result) {
@@ -165,7 +160,7 @@ async function checkSignIn(reuse = false) {
   const startedAtSync = syncCount;
   const signedOut = new Set(liveSignedOutSites ?? (lastDiagnostics?.health?.signedOutSites || []));
   await Promise.all(signInSites.map(async ({ site }) => {
-    const response = await sendMessage({ type: "checkSignIn", site, reuse }).catch(() => null);
+    const response = await chrome.runtime.sendMessage({ type: "checkSignIn", site, reuse }).catch(() => null);
     const answer = response?.result?.signedOut;
     if (syncCount !== startedAtSync || typeof answer !== "boolean") return;
     if (answer) signedOut.add(site);
@@ -196,7 +191,7 @@ async function runSync() {
   setStatus("Syncing LeetCode and NeetCode...");
   const stopTimer = startTimer();
   try {
-    const response = await sendMessage({ type: "runSync" }).finally(stopTimer);
+    const response = await chrome.runtime.sendMessage({ type: "runSync" }).finally(stopTimer);
     if (!response?.ok) {
       throw new Error(response?.error || "Unknown sync error.");
     }
@@ -441,7 +436,7 @@ function renderSettings(settings) {
 
 async function saveSettings(settings) {
   try {
-    const response = await sendMessage({ type: "saveSettings", settings });
+    const response = await chrome.runtime.sendMessage({ type: "saveSettings", settings });
     if (!response?.ok) throw new Error(response?.error || "Unknown error.");
     renderSettings(response.result);
     setStatus("Settings saved.");
@@ -453,7 +448,7 @@ async function saveSettings(settings) {
 
 async function backUpMappings() {
   try {
-    const response = await sendMessage({ type: "exportManualMappings" });
+    const response = await chrome.runtime.sendMessage({ type: "exportManualMappings" });
     if (!response?.ok) throw new Error(response?.error || "Unknown error.");
     if (!Object.keys(response.result.mappings).length) {
       setStatus("There are no saved mappings to back up.");
@@ -477,7 +472,7 @@ async function restoreMappings() {
     } catch (_error) {
       throw new Error("That file is not valid JSON.");
     }
-    const response = await sendMessage({ type: "importManualMappings", mappings: backup?.mappings });
+    const response = await chrome.runtime.sendMessage({ type: "importManualMappings", mappings: backup?.mappings });
     if (!response?.ok) throw new Error(response?.error || "Unknown error.");
     const { importedCount, syncResult } = response.result;
     if (syncResult) {
@@ -491,7 +486,7 @@ async function restoreMappings() {
 }
 
 async function refreshDiagnostics() {
-  const response = await sendMessage({ type: "getDiagnostics" });
+  const response = await chrome.runtime.sendMessage({ type: "getDiagnostics" });
   if (!response?.ok) {
     throw new Error(response?.error || "Could not load diagnostics.");
   }
@@ -540,8 +535,8 @@ function renderDiagnostics(diagnostics) {
     const status = String(health.status || "unknown");
     const at = health.lastRunAt ? new Date(health.lastRunAt).toLocaleString() : "unknown time";
     const durationMs = Number(health.lastDurationMs || 0);
-    const unresolved = Number(health.unresolvedCount || 0);
-    const mapped = Number(health.mappedByManual || 0);
+    const unresolved = Number(diagnostics.lastSyncSummary?.unresolvedCount || 0);
+    const mapped = Number(diagnostics.lastSyncSummary?.mappedByManual || 0);
     const errorSuffix = health.lastError ? `, error: ${health.lastError}` : "";
     diagHealthEl.textContent =
       `Last sync: ${status} at ${at}, ${durationMs}ms, unresolved ${unresolved}, mapped ${mapped}` +
@@ -572,44 +567,13 @@ async function copyDebugReport() {
   try {
     await refreshDiagnostics();
     const payload = JSON.stringify(lastDiagnostics || {}, null, 2);
-    const copied = await copyToClipboard(payload);
-    if (!copied) {
-      throw new Error("Clipboard write was blocked.");
-    }
+    await navigator.clipboard.writeText(payload);
     setStatus("Debug report copied.");
   } catch (error) {
     setStatus(`Copy debug failed: ${String(error?.message || error)}`);
   } finally {
     copyDebugBtn.disabled = isSyncing;
   }
-}
-
-async function copyToClipboard(text) {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch (_error) {
-      // Fall back to execCommand.
-    }
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-  textarea.focus();
-  textarea.select();
-  let copied = false;
-  try {
-    copied = document.execCommand("copy");
-  } catch (_error) {
-    copied = false;
-  }
-  document.body.removeChild(textarea);
-  return copied;
 }
 
 function renderMappingSection(mapping) {
@@ -737,6 +701,28 @@ function safeHref(value) {
   }
 }
 
+async function applyMappingChange(payload, { buttonEl, pastTense, errorPrefix, fallbackError }) {
+  if (buttonEl) buttonEl.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage(payload);
+    if (!response?.ok) {
+      throw new Error(response?.error || fallbackError);
+    }
+    if (response?.result?.syncResult) {
+      renderResult(response.result.syncResult, false);
+      await refreshDiagnostics();
+      setStatus(`Mapping ${pastTense}.`);
+    } else {
+      setStatus(`Mapping ${pastTense}. Running sync...`);
+      await runSync();
+    }
+  } catch (error) {
+    setStatus(`${errorPrefix} mapping failed: ${String(error?.message || error)}`);
+  } finally {
+    if (buttonEl) buttonEl.disabled = isSyncing;
+  }
+}
+
 async function saveMapping(ref, title, buttonEl) {
   if (isSyncing) return;
   const cleanTitle = String(title || "").trim();
@@ -744,71 +730,20 @@ async function saveMapping(ref, title, buttonEl) {
     setStatus("Enter a LeetCode title before saving.");
     return;
   }
-
-  if (buttonEl) buttonEl.disabled = true;
-  try {
-    const response = await sendMessage({
-      type: "saveManualMapping",
-      ref,
-      title: cleanTitle
-    });
-    if (!response?.ok) {
-      throw new Error(response?.error || "Failed to save mapping.");
-    }
-    if (response?.result?.syncResult) {
-      renderResult(response.result.syncResult, false);
-      await refreshDiagnostics();
-      setStatus("Mapping saved.");
-    } else {
-      setStatus("Mapping saved. Running sync...");
-      await runSync();
-    }
-  } catch (error) {
-    setStatus(`Save mapping failed: ${String(error?.message || error)}`);
-  } finally {
-    if (buttonEl) buttonEl.disabled = isSyncing;
-  }
+  await applyMappingChange(
+    { type: "saveManualMapping", ref, title: cleanTitle },
+    { buttonEl, pastTense: "saved", errorPrefix: "Save", fallbackError: "Failed to save mapping." }
+  );
 }
 
 async function deleteMapping(ref, buttonEl) {
   if (isSyncing) return;
-  if (buttonEl) buttonEl.disabled = true;
-  try {
-    const response = await sendMessage({
-      type: "deleteManualMapping",
-      ref
-    });
-    if (!response?.ok) {
-      throw new Error(response?.error || "Failed to delete mapping.");
-    }
-    if (response?.result?.syncResult) {
-      renderResult(response.result.syncResult, false);
-      await refreshDiagnostics();
-      setStatus("Mapping removed.");
-    } else {
-      setStatus("Mapping removed. Running sync...");
-      await runSync();
-    }
-  } catch (error) {
-    setStatus(`Remove mapping failed: ${String(error?.message || error)}`);
-  } finally {
-    if (buttonEl) buttonEl.disabled = isSyncing;
-  }
+  await applyMappingChange(
+    { type: "deleteManualMapping", ref },
+    { buttonEl, pastTense: "removed", errorPrefix: "Remove", fallbackError: "Failed to delete mapping." }
+  );
 }
 
 function setStatus(text) {
   statusEl.textContent = text;
-}
-
-function sendMessage(payload) {
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendMessage(payload, (response) => {
-      const err = chrome.runtime.lastError;
-      if (err) {
-        reject(new Error(err.message));
-        return;
-      }
-      resolve(response);
-    });
-  });
 }
