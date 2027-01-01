@@ -23,7 +23,7 @@ function fixture({
   catalog = [twoSum, validAnagram, containsDuplicate], idToken = "eyJfixture", stsExtra = {},
   hasAuth = true, authExtra = {}, statusUnknown = false, refreshStatus = 200, openTabs = [], session = {}, lightPageFails = false, sleepingTabs = false, neetcodeHangs = false, leetcodeHangs = false, rejectTokens = [], brokenTokens = [], otherLogins = [], failuresBeforeSuccess = 0,
   emptyPageSkips = [], alwaysEmptySkip = null, totalInflation = 0,
-  loginCookie = true, local = {}, alarm = null, badgeFails = false
+  quota = Infinity, loginCookie = true, local = {}, alarm = null, badgeFails = false
 } = {}) {
   const storage = { manualRefMappings: manualMappings, ...local };
   const alarms = { current: alarm, created: 0, fire: null };
@@ -38,7 +38,10 @@ function fixture({
     async get(keys) {
       return structuredClone(Object.fromEntries([keys].flat().map((key) => [key, values[key]])));
     },
-    async set(next) { state.writes.push(...Object.keys(next)); Object.assign(values, structuredClone(next)); },
+    async set(next) {
+      if (JSON.stringify({ ...values, ...next }).length > quota) throw new Error("Quota exceeded");
+      state.writes.push(...Object.keys(next)); Object.assign(values, structuredClone(next));
+    },
     async remove(keys) { for (const key of [keys].flat()) delete values[key]; }
   });
   const event = () => {
@@ -762,6 +765,14 @@ test("leaves a background tab open once the user has switched to it", async () =
 test("counts mappings with non-Latin titles separately", async () => {
   const f = fixture({ completed: ["aaa", "bbb"], manualMappings: { aaa: "两数之和", bbb: "有效的字母异位词" } });
   assert.equal((await f.send({ type: "runSync" })).result.totals.neetcodeCompleted, 2);
+});
+
+test("rejects a huge mapping backup instead of filling storage and blocking syncs", async () => {
+  const f = fixture({ quota: 10 * 1024 * 1024 });
+  await f.send({ type: "runSync" });
+  const mappings = { aaa: "x".repeat(6 * 1024 * 1024) };
+  assert.equal((await f.send({ type: "importManualMappings", mappings })).ok, false);
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
 });
 
 test("manifest requests only required permissions and omits unused tabs permission", () => {

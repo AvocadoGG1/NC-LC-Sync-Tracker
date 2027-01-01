@@ -27,6 +27,7 @@ const SIGNED_OUT_GRACE_MS = 2_500;
 const EXISTING_TAB_TIMEOUT_MS = 30_000;
 const NEW_TAB_SCRIPT_TIMEOUT_MS = 120_000;
 const KEEP_ALIVE_MS = 20_000;
+const MAX_IMPORT_CHARS = 1_000_000;
 
 const enqueueStateWrite = createQueue();
 const enqueueTabWrite = createQueue();
@@ -389,6 +390,10 @@ async function importManualMappings(rawMappings) {
   const importedCount = Object.keys(normalized).length;
   if (!importedCount) {
     throw new Error("No valid manual mappings found to import.");
+  }
+  // Mappings are also saved inside each result, so a huge file would fill storage and block syncs.
+  if (JSON.stringify(normalized).length > MAX_IMPORT_CHARS) {
+    throw new Error("That backup is too large to restore.");
   }
 
   const syncResult = await updateManualMappings((mappings) => Object.assign(mappings, normalized));
