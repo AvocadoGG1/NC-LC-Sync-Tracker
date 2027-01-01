@@ -1191,10 +1191,15 @@ async function scrapeLeetCodeInPage({
     }
 
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-    if (first.total - questions.length > allowedShortfall(first.total)) {
-      throw new Error(`LeetCode returned ${questions.length} of ${first.total} expected questions.`);
+    // Count each usable problem once, so repeated or blank rows cannot hide missing ones.
+    const unique = new Map();
+    for (const question of questions) {
+      if (question?.title && question?.titleSlug) unique.set(question.titleSlug, question);
     }
-    return questions.filter((question) => question?.title && question?.titleSlug);
+    if (first.total - unique.size > allowedShortfall(first.total)) {
+      throw new Error(`LeetCode returned ${unique.size} of ${first.total} expected questions.`);
+    }
+    return [...unique.values()];
   }
 
   try {

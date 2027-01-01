@@ -709,6 +709,24 @@ test("treats an empty LeetCode page before total as an error and tolerates sligh
   }
 });
 
+test("keeps the previous totals when LeetCode repeats a page or sends blank rows", async () => {
+  const all = Array.from({ length: 350 }, (_, i) => ({ title: `P ${i}`, titleSlug: `p-${i}` }));
+  const f = fixture();
+  f.state.solved = all;
+  await f.send({ type: "runSync" });
+  const saved = structuredClone(f.storage.lastSyncResult);
+  assert.equal(saved.totals.leetcodeSolved, 350);
+
+  for (const solved of [
+    { length: 350, slice: () => all.slice(0, 100) },
+    all.map((question) => ({ ...question, title: null }))
+  ]) {
+    f.state.solved = solved;
+    assert.match((await f.send({ type: "runSync" })).error, /of 350 expected/);
+    assert.deepEqual(f.storage.lastSyncResult, saved);
+  }
+});
+
 test("manifest requests only required permissions and omits unused tabs permission", () => {
   const manifest = JSON.parse(readFileSync(resolve(extensionDir, "manifest.json"), "utf8"));
   assert.deepEqual(manifest.permissions, ["storage", "scripting", "alarms", "cookies"]);
