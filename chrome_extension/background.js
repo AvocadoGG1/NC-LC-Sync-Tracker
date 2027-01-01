@@ -1472,6 +1472,8 @@ async function scrapeNeetCodeCompletedInPage() {
         return { ok: true, ...(await fetchWithCandidate(candidate)) };
       } catch (error) {
         lastError = error;
+        // Only a rejected login justifies trying another one, which may be a different account.
+        if (error?.status !== 401 && !error?.signedOut) break;
       }
     }
 

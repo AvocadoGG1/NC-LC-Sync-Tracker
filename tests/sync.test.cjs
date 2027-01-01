@@ -21,7 +21,7 @@ function jwt(expirationMs) {
 function fixture({
   completed = [], completedEnvelope = null, manualMappings = {}, graphQLError = false, direct = {}, signedIn = true,
   catalog = [twoSum, validAnagram, containsDuplicate], idToken = "eyJfixture", stsExtra = {},
-  hasAuth = true, authExtra = {}, statusUnknown = false, refreshStatus = 200, openTabs = [], session = {}, lightPageFails = false, sleepingTabs = false, neetcodeHangs = false, leetcodeHangs = false, rejectTokens = [], failuresBeforeSuccess = 0,
+  hasAuth = true, authExtra = {}, statusUnknown = false, refreshStatus = 200, openTabs = [], session = {}, lightPageFails = false, sleepingTabs = false, neetcodeHangs = false, leetcodeHangs = false, rejectTokens = [], brokenTokens = [], otherLogins = [], failuresBeforeSuccess = 0,
   emptyPageSkips = [], alwaysEmptySkip = null, totalInflation = 0,
   loginCookie = true, local = {}, alarm = null, badgeFails = false
 } = {}) {
@@ -56,7 +56,7 @@ function fixture({
   const indexedDB = {
     open() {
       const request = {};
-      const rows = { result: hasAuth ? [{ value: { stsTokenManager: { accessToken: idToken, ...stsExtra }, apiKey: "key", ...authExtra } }] : [] };
+      const rows = { result: hasAuth ? [{ value: { stsTokenManager: { accessToken: idToken, ...stsExtra }, apiKey: "key", ...authExtra } }, ...otherLogins] : [] };
       state.dbOpen += 1;
       request.result = {
         close: () => { state.dbOpen -= 1; },
@@ -111,7 +111,9 @@ function fixture({
     assert.equal(JSON.parse(body).data.functionId, "getCompletedProblems");
     request.kind = "neetcode";
     if (neetcodeHangs) return new Promise(() => {});
-    if (rejectTokens.includes(headers.Authorization.replace("Bearer ", ""))) return refuse(401);
+    const token = headers.Authorization.replace("Bearer ", "");
+    if (rejectTokens.includes(token)) return refuse(401);
+    if (brokenTokens.includes(token)) return refuse(500);
     return reply(state.completedEnvelope !== null ? state.completedEnvelope : { data: state.completed });
   };
 
@@ -738,6 +740,15 @@ test("keeps the previous totals when NeetCode's reply changes shape", async () =
   // A new user's only problem can be unmatched, and must still be offered for mapping.
   const g = fixture({ completed: ["brand-new"] });
   assert.equal((await g.send({ type: "runSync" })).result.mapping.unresolvedCount, 1);
+});
+
+test("uses another saved NeetCode login only when the first one is rejected", async () => {
+  const otherLogins = [{ value: { stsTokenManager: { accessToken: "eyJother" }, apiKey: "key" } }];
+  const broken = fixture({ otherLogins, brokenTokens: ["eyJfixture"] });
+  assert.match((await broken.send({ type: "runSync" })).error, /500/);
+  assert.equal(broken.storage.lastSyncResult, undefined);
+  const rejected = fixture({ otherLogins, rejectTokens: ["eyJfixture"] });
+  assert.equal((await rejected.send({ type: "runSync" })).ok, true);
 });
 
 test("manifest requests only required permissions and omits unused tabs permission", () => {
