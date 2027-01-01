@@ -156,6 +156,12 @@ async function performSync() {
         await readManualMappings(),
         catalog.slugToDifficulty || {}
       );
+      const previous = (await chrome.storage.local.get(SYNC_RESULT_KEY))[SYNC_RESULT_KEY];
+      // Several problems all unmatched at once means NeetCode changed its reply, not that progress is
+      // gone. A single one can be genuine.
+      if (neetcodeRefs.length && !result.totals.neetcodeCompleted && previous?.totals?.neetcodeCompleted > 1) {
+        throw new Error("NeetCode's reply was not recognized, so your last totals were kept.");
+      }
       await chrome.storage.local.set({
         [SYNC_RESULT_KEY]: result,
         [SYNC_INPUTS_KEY]: inputs,

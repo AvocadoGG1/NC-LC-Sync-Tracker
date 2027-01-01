@@ -727,6 +727,19 @@ test("keeps the previous totals when LeetCode repeats a page or sends blank rows
   }
 });
 
+test("keeps the previous totals when NeetCode's reply changes shape", async () => {
+  const f = fixture({ completed: ["two-sum", "valid-anagram"] });
+  await f.send({ type: "runSync" });
+  const saved = structuredClone(f.storage.lastSyncResult);
+  f.state.completed = { "two-sum": { done: true }, "valid-anagram": { done: true } };
+  assert.match((await f.send({ type: "runSync" })).error, /not recognized/);
+  assert.deepEqual(f.storage.lastSyncResult, saved);
+
+  // A new user's only problem can be unmatched, and must still be offered for mapping.
+  const g = fixture({ completed: ["brand-new"] });
+  assert.equal((await g.send({ type: "runSync" })).result.mapping.unresolvedCount, 1);
+});
+
 test("manifest requests only required permissions and omits unused tabs permission", () => {
   const manifest = JSON.parse(readFileSync(resolve(extensionDir, "manifest.json"), "utf8"));
   assert.deepEqual(manifest.permissions, ["storage", "scripting", "alarms", "cookies"]);
