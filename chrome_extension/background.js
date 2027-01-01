@@ -310,12 +310,21 @@ async function getDiagnostics() {
   const diagnostics = {
     generatedAt: new Date().toISOString(),
     extensionVersion: chrome.runtime.getManifest().version,
-    health: data?.[SYNC_HEALTH_KEY] || null,
+    health: redactHealth(data?.[SYNC_HEALTH_KEY]),
     lastSyncSummary: summarizeLastSync(lastResult),
     manualMappingCount: mappingCount
   };
 
   return diagnostics;
+}
+
+// Users paste the debug report into public issues, and an error can quote a site's reply.
+function redactHealth(health) {
+  if (!health?.lastError) return health || null;
+  const lastError = String(health.lastError)
+    .replace(/[^\s@"'<>]+@[^\s@"'<>]+/g, "[email hidden]")
+    .replace(/[\w.-]{40,}/g, "[value hidden]");
+  return { ...health, lastError };
 }
 
 function summarizeLastSync(result) {

@@ -775,6 +775,14 @@ test("rejects a huge mapping backup instead of filling storage and blocking sync
   assert.equal((await f.send({ type: "runSync" })).ok, true);
 });
 
+test("keeps emails and tokens out of the debug report", async () => {
+  const error = `No user someone@example.com for ${jwt(Date.now())}`;
+  const f = fixture({ completedEnvelope: { data: { error } } });
+  await f.send({ type: "runSync" });
+  const { lastError } = (await f.send({ type: "getDiagnostics" })).result.health;
+  assert.equal(lastError, "NeetCode error: No user [email hidden] for [value hidden]");
+});
+
 test("manifest requests only required permissions and omits unused tabs permission", () => {
   const manifest = JSON.parse(readFileSync(resolve(extensionDir, "manifest.json"), "utf8"));
   assert.deepEqual(manifest.permissions, ["storage", "scripting", "alarms", "cookies"]);
