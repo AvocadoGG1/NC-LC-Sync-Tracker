@@ -751,6 +751,14 @@ test("uses another saved NeetCode login only when the first one is rejected", as
   assert.equal((await rejected.send({ type: "runSync" })).ok, true);
 });
 
+test("leaves a background tab open once the user has switched to it", async () => {
+  const f = fixture();
+  f.onUpdated.addListener((id) => { f.tabs.get(id).active = true; });
+  assert.equal((await f.send({ type: "runSync" })).ok, true);
+  assert.equal(f.tabs.size, 1);
+  assert.deepEqual(f.session.temporaryTabIds, []);
+});
+
 test("manifest requests only required permissions and omits unused tabs permission", () => {
   const manifest = JSON.parse(readFileSync(resolve(extensionDir, "manifest.json"), "utf8"));
   assert.deepEqual(manifest.permissions, ["storage", "scripting", "alarms", "cookies"]);

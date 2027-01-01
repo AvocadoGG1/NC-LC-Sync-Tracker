@@ -829,7 +829,8 @@ function updateTemporaryTabs(update) {
 async function closeTemporaryTab(tabId) {
   if (!tabId) return;
   try {
-    await chrome.tabs.remove(tabId);
+    // Leave a tab the user has since switched to.
+    if (!(await chrome.tabs.get(tabId)).active) await chrome.tabs.remove(tabId);
   } catch (_error) {
     // Tab may have already been closed; ignore.
   }
@@ -838,12 +839,7 @@ async function closeTemporaryTab(tabId) {
 
 async function closeOrphanedTabs() {
   const data = await chrome.storage.session.get(TEMP_TABS_KEY);
-  for (const tabId of data[TEMP_TABS_KEY] || []) {
-    const tab = await chrome.tabs.get(tabId).catch(() => null);
-    // Leave a tab the user has since switched to.
-    if (tab?.active) await updateTemporaryTabs((ids) => ids.filter((id) => id !== tabId));
-    else await closeTemporaryTab(tabId);
-  }
+  for (const tabId of data[TEMP_TABS_KEY] || []) await closeTemporaryTab(tabId);
 }
 
 function tabUrlMatchesHost(url, expectedHost) {
