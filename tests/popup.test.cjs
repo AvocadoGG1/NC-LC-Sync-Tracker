@@ -430,6 +430,18 @@ test("exports solved problems as CSV and JSON", async () => {
   assert.equal(JSON.parse(await downloads[1].text()).problems.length, 3);
 });
 
+test("CSV export does not let a title run as a spreadsheet formula", async () => {
+  const titles = ["=HYPERLINK(\"https://example.com\")", "+1", "-1", "@SUM(A1)", "3Sum"];
+  const result = { ...makeSyncResult(), sets: { both: titles } };
+  const { elements, downloads } = popupFixture(async ({ type }) =>
+    type === "getLastSyncResult" ? { ok: true, result } : { ok: true, result: null }
+  );
+  await flushMicrotasks();
+  await elements.exportCsvBtn.click();
+  const cells = (await downloads[0].text()).split("\r\n").slice(1).map((row) => row.split('","')[0].slice(1));
+  assert.deepEqual(cells.sort(), ["'+1", "'-1", "'=HYPERLINK(\"\"https://example.com\"\")", "'@SUM(A1)", "3Sum"]);
+});
+
 test("loads and saves settings, and restores a mapping backup", async () => {
   const { elements, messages } = featureFixture();
   await flushMicrotasks();

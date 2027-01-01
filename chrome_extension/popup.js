@@ -403,7 +403,8 @@ function listProblems(result) {
 }
 
 function problemsToCsv(problems) {
-  const quote = (value) => `"${String(value).replace(/"/g, '""')}"`;
+  // A leading apostrophe stops spreadsheets from running a title as a formula.
+  const quote = (value) => `"${String(value).replace(/^(?=[=+\-@\t\r])/, "'").replace(/"/g, '""')}"`;
   const rows = problems.map((problem) => [
     problem.title,
     problem.difficulty,
