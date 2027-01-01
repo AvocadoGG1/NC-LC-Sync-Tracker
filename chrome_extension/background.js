@@ -853,7 +853,7 @@ function tabUrlMatchesHost(url, expectedHost) {
 }
 
 function normalizeTitle(title) {
-  return String(title || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return String(title || "").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
 }
 
 function normalizeRefKey(value) {

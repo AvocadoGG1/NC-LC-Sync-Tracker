@@ -759,6 +759,11 @@ test("leaves a background tab open once the user has switched to it", async () =
   assert.deepEqual(f.session.temporaryTabIds, []);
 });
 
+test("counts mappings with non-Latin titles separately", async () => {
+  const f = fixture({ completed: ["aaa", "bbb"], manualMappings: { aaa: "两数之和", bbb: "有效的字母异位词" } });
+  assert.equal((await f.send({ type: "runSync" })).result.totals.neetcodeCompleted, 2);
+});
+
 test("manifest requests only required permissions and omits unused tabs permission", () => {
   const manifest = JSON.parse(readFileSync(resolve(extensionDir, "manifest.json"), "utf8"));
   assert.deepEqual(manifest.permissions, ["storage", "scripting", "alarms", "cookies"]);
